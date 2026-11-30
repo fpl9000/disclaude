@@ -225,6 +225,8 @@ func (e *Engine) HandleMessage(m Message) {
 		IsSelf:     m.AuthorID == e.cfg.Policy.BotUserID,
 		Content:    m.Content,
 		Time:       m.Time,
+		ReplyToID:  replyToID(m),
+		ReplyTo:    e.replyEntry(m),
 	})
 
 	if d == OwnerCommand {
@@ -371,6 +373,7 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		Conv:         c.key,
 		SystemPrompt: e.cfg.SystemPrompt,
 		Transcript:   c.history.Render(e.cfg.SelfName),
+		Quoted:       RenderEntries(c.history.Quoted(MaxQuotedMessages), e.cfg.SelfName),
 		SelfName:     e.cfg.SelfName,
 	}
 	for _, p := range c.triggers {
@@ -457,7 +460,13 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		e.mu.Lock()
 		now = e.clock.Now()
 		for i := range sentIDs {
-			c.history.Add(Entry{ID: sentIDs[i], AuthorID: e.cfg.Policy.BotUserID, IsSelf: true, Content: sentText[i], Time: now})
+			ent := Entry{ID: sentIDs[i], AuthorID: e.cfg.Policy.BotUserID, IsSelf: true, Content: sentText[i], Time: now}
+			if i == 0 {
+				// The first piece is sent as a Discord reply to the last
+				// trigger, so the transcript labels it that way too.
+				ent.ReplyToID = replyTo
+			}
+			c.history.Add(ent)
 		}
 		if len(sentIDs) > 0 {
 			c.lastReply = now
@@ -521,4 +530,39 @@ func (e *Engine) runCommandLocked(c *conversation, m Message) string {
 // logf writes a log line via the configured logger.
 func (e *Engine) logf(format string, args ...any) {
 	e.cfg.Logf(format, args...)
+}
+
+// MaxQuotedMessages caps how many out-of-window replied-to messages are
+// quoted to Claude in one turn.
+const MaxQuotedMessages = 3
+
+// replyToID returns the ID of the message m replies to, from whichever of
+// the two reply fields the adapter filled in.
+func replyToID(m Message) string {
+	if m.ReplyToID != "" {
+		return m.ReplyToID
+	}
+	if m.ReplyTo != nil {
+		return m.ReplyTo.ID
+	}
+	return ""
+}
+
+// replyEntry turns the replied-to message the adapter supplied, if any, into
+// a transcript entry. It returns nil when the adapter supplied none; History
+// then looks the original up in the transcript. The content is shortened to
+// MaxQuotedChars by History.Add.
+func (e *Engine) replyEntry(m Message) *Entry {
+	if m.ReplyTo == nil {
+		return nil
+	}
+	r := m.ReplyTo
+	return &Entry{
+		ID:         r.ID,
+		AuthorID:   r.AuthorID,
+		AuthorName: r.AuthorName,
+		IsSelf:     e.cfg.Policy.BotUserID != "" && r.AuthorID == e.cfg.Policy.BotUserID,
+		Content:    r.Content,
+		Time:       r.Time,
+	}
 }

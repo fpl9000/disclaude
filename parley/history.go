@@ -15,7 +15,22 @@ type Entry struct {
 	IsSelf     bool      // true for Claude's own messages
 	Content    string    // message text (possibly truncated, see History.MaxEntryChars)
 	Time       time.Time // when it was posted
+
+	// ReplyToID is the ID of the message this one replies to, or empty.
+	ReplyToID string
+
+	// ReplyTo is a copy of the replied-to message, kept so that the
+	// transcript can say who is being answered, and so the message can be
+	// quoted to Claude after it has fallen out of the transcript window
+	// (see Quoted). It is nil when the replied-to message is unknown or
+	// was deleted. A copy's own ReplyTo is always nil.
+	ReplyTo *Entry
 }
+
+// MaxQuotedChars caps the length of a replied-to message kept on an entry.
+// The point is to remind Claude what is being answered, not to restore a
+// long message in full.
+const MaxQuotedChars = 500
 
 // History is the bounded, in-memory transcript of one conversation.
 //
@@ -53,6 +68,28 @@ func (h *History) Add(e Entry) bool {
 		}
 	}
 	e.Content = truncateRunes(e.Content, h.MaxEntryChars)
+
+	// If this is a reply and the caller did not supply the original, look it
+	// up in the transcript.
+	if e.ReplyToID != "" && e.ReplyTo == nil {
+		for _, old := range h.entries {
+			if old.ID == e.ReplyToID {
+				e.ReplyTo = &old
+				break
+			}
+		}
+	}
+	if e.ReplyTo != nil {
+		// Keep a private, shortened, one-level copy.
+		rt := *e.ReplyTo
+		rt.ReplyTo, rt.ReplyToID = nil, ""
+		rt.Content = truncateRunes(rt.Content, MaxQuotedChars)
+		e.ReplyTo = &rt
+		if e.ReplyToID == "" {
+			e.ReplyToID = rt.ID
+		}
+	}
+
 	h.entries = append(h.entries, e)
 	h.trim()
 	return true
@@ -73,15 +110,66 @@ func (h *History) Edit(id, content string) bool {
 }
 
 // Delete removes the entry with the given ID, if present. A message its
-// author deleted should stop being part of what Claude sees.
+// author deleted should stop being part of what Claude sees, so copies of it
+// kept on replies are dropped too; those replies then read as "replying to
+// an earlier message". It reports whether anything was removed.
 func (h *History) Delete(id string) bool {
-	for i := range h.entries {
+	found := false
+	for i := 0; i < len(h.entries); i++ {
 		if h.entries[i].ID == id {
 			h.entries = append(h.entries[:i], h.entries[i+1:]...)
-			return true
+			i--
+			found = true
+			continue
+		}
+		if rt := h.entries[i].ReplyTo; rt != nil && rt.ID == id {
+			h.entries[i].ReplyTo = nil
+			found = true
 		}
 	}
-	return false
+	return found
+}
+
+// Quoted returns the replied-to messages that are no longer in the
+// transcript window, oldest reply first, at most limit of them (the most
+// recent ones), without duplicates. Claude is shown these alongside the
+// transcript so that a reply to something said long ago still makes sense.
+// limit <= 0 means no limit.
+func (h *History) Quoted(limit int) []Entry {
+	present := make(map[string]bool, len(h.entries))
+	for _, e := range h.entries {
+		if e.ID != "" {
+			present[e.ID] = true
+		}
+	}
+	seen := make(map[string]bool)
+	var out []Entry
+	// Walk newest first so the limit keeps the most recent, then reverse.
+	for i := len(h.entries) - 1; i >= 0; i-- {
+		rt := h.entries[i].ReplyTo
+		if rt == nil || present[rt.ID] || seen[rt.ID] {
+			continue
+		}
+		seen[rt.ID] = true
+		out = append(out, *rt)
+		if limit > 0 && len(out) == limit {
+			break
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// RenderEntries renders entries in transcript format (see Render), one per
+// line. It is used for quoted messages.
+func RenderEntries(entries []Entry, selfName string) string {
+	lines := make([]string, len(entries))
+	for i, e := range entries {
+		lines[i] = renderEntry(e, selfName)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // Clear forgets the whole conversation.
@@ -115,15 +203,30 @@ func (h *History) Render(selfName string) string {
 	return b.String()
 }
 
-// renderEntry renders one transcript line.
+// renderEntry renders one transcript line. A reply names who it answers:
+//
+//	[Sam #ab12, replying to Alex #cd34]: good point
+//	[Sam #ab12, replying to Claude]: thanks!
+//	[Sam #ab12, replying to an earlier message]: (original unknown or deleted)
 func renderEntry(e Entry, selfName string) string {
-	var label string
-	if e.IsSelf {
-		label = "[" + cleanName(selfName) + "]: "
-	} else {
-		label = "[" + cleanName(e.AuthorName) + " #" + SpeakerTag(e.AuthorID) + "]: "
+	who := speakerLabel(e, selfName)
+	if e.ReplyToID != "" {
+		target := "an earlier message"
+		if e.ReplyTo != nil {
+			target = speakerLabel(*e.ReplyTo, selfName)
+		}
+		who += ", replying to " + target
 	}
-	return label + escapeContent(e.Content)
+	return "[" + who + "]: " + escapeContent(e.Content)
+}
+
+// speakerLabel is the name part of a transcript label: Claude's name for
+// its own lines, otherwise the cleaned display name plus the ID-derived tag.
+func speakerLabel(e Entry, selfName string) string {
+	if e.IsSelf {
+		return cleanName(selfName)
+	}
+	return cleanName(e.AuthorName) + " #" + SpeakerTag(e.AuthorID)
 }
 
 // trim drops the oldest entries until both budgets are met. It always keeps

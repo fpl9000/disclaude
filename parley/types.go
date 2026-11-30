@@ -58,6 +58,21 @@ type Message struct {
 	// the bot's own messages.
 	RepliesToBot bool
 
+	// ReplyToID is the ID of the message this one replies to, when it is a
+	// Discord "reply" to any message (Claude's or anyone else's), and empty
+	// otherwise. It lets the transcript say who is answering whom, which is
+	// the useful part of a reply chain without giving up the channel-wide
+	// transcript.
+	ReplyToID string
+
+	// ReplyTo is the replied-to message itself, when the adapter has it.
+	// Discord normally includes it with a reply event; when it does not, the
+	// adapter can fetch it with one REST call. It may be nil even when
+	// ReplyToID is set (for example if the original was deleted), in which
+	// case the engine looks it up in its own transcript. Its own ReplyTo
+	// field is ignored: only one level of reply is followed.
+	ReplyTo *Message
+
 	// Time is when the message was posted.
 	Time time.Time
 }

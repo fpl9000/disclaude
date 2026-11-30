@@ -17,6 +17,12 @@ type Request struct {
 	// conversation (see History.Render), oldest line first.
 	Transcript string
 
+	// Quoted holds, in the same format as Transcript, the messages that
+	// someone in the transcript replied to but that have since fallen out of
+	// the transcript window, so that a reply to something said long ago still
+	// makes sense. It is empty when there are none.
+	Quoted string
+
 	// SelfName is how Claude's own lines are labelled in Transcript.
 	SelfName string
 

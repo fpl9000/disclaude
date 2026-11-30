@@ -50,6 +50,14 @@ func RenderUserTurn(req Request) string {
 	b.WriteString(req.Transcript)
 	b.WriteString("\n</transcript>\n\n")
 
+	if req.Quoted != "" {
+		// Replied-to messages older than the transcript window, so that a
+		// line marked "replying to" has something to point at.
+		b.WriteString("Earlier messages that someone above replied to, no longer in the transcript:\n<quoted>\n")
+		b.WriteString(req.Quoted)
+		b.WriteString("\n</quoted>\n\n")
+	}
+
 	if req.Direct {
 		b.WriteString("These messages addressed you and are waiting for your reply:\n")
 	} else {

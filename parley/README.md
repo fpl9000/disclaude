@@ -9,7 +9,7 @@ Nothing here changes `disbot`. disbot is `package main` in the repository root a
 | File | What it does |
 |---|---|
 | `policy.go` | Decides, per message, whether to ignore it, just remember it, treat it as a direct address to Claude, treat it as ambient chatter, or run an owner command. Identity is always by user ID, never by display name. |
-| `history.go` | The bounded per-conversation transcript. Renders lines as `[Name #tag]: text`, where the tag comes from the user ID, and escapes multi-line messages so nobody can forge a line from someone else or from Claude. |
+| `history.go` | The bounded per-conversation transcript. Renders lines as `[Name #tag]: text`, where the tag comes from the user ID, and escapes multi-line messages so nobody can forge a line from someone else or from Claude. Discord replies are labelled (`[Sam #ab12, replying to Alex #cd34]: ...`), and a replied-to message that has left the window is quoted to Claude separately. |
 | `engine.go` | Debounce (quiet period plus a maximum wait), one generation in flight per conversation, regenerate-once when the conversation moves on mid-generation, per-conversation and per-user rate limits, daily reply and spending caps, owner commands. |
 | `outgoing.go` | Defuses `@everyone`, `@here` and role mentions, and splits long replies into pieces under Discord's 2,000-character limit, closing and reopening code blocks across pieces. |
 | `prompt.go` | A draft system prompt, the user-turn text a real brain would send to the Claude API, and parsing of Claude's "stay silent" answer. |

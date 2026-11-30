@@ -369,13 +369,14 @@ func TestThreadsAreSeparateConversations(t *testing.T) {
 }
 
 // The Gateway echoes Claude's own messages back; they must not appear twice.
+// (Claude's line is labelled as a reply to Sam, so match on the text only.)
 func TestOwnEchoIsNotDuplicated(t *testing.T) {
 	h := newHarness(t, reply("Hello!"), nil)
 	h.eng.HandleMessage(msg("m1", "sam", "hi", true))
 	h.clock.Advance(5 * time.Second)
 	echo := msg("sent-1", "bot", "Hello!", false)
 	h.eng.HandleMessage(echo)
-	if n := strings.Count(h.eng.Transcript("ch:general"), "[Claude]: Hello!"); n != 1 {
+	if n := strings.Count(h.eng.Transcript("ch:general"), "]: Hello!"); n != 1 {
 		t.Fatalf("own line appears %d times", n)
 	}
 }

@@ -131,7 +131,10 @@ func (p *Policy) Classify(m Message) Decision {
 	}
 
 	// Direct address.
-	if m.IsDM || m.MentionsBot || m.RepliesToBot || p.NamesBot(m.Content) {
+	// A reply to one of Claude's messages counts whether the adapter set
+	// RepliesToBot or only supplied the replied-to message.
+	repliesToBot := m.RepliesToBot || (m.ReplyTo != nil && p.BotUserID != "" && m.ReplyTo.AuthorID == p.BotUserID)
+	if m.IsDM || m.MentionsBot || repliesToBot || p.NamesBot(m.Content) {
 		return Direct
 	}
 
