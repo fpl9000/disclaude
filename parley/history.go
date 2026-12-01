@@ -3,6 +3,7 @@ package parley
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -46,6 +47,12 @@ type History struct {
 	MaxChars      int // budget for the rendered transcript, in characters
 	MaxEntries    int // budget in number of messages
 	MaxEntryChars int // longest single message kept, in characters
+
+	// GapMarkerAfter, when positive, makes Render insert a line such as
+	// "(3 days later)" between two messages posted at least this far apart,
+	// so that in a quiet channel Claude can tell a week-old question from
+	// one asked a minute ago. Zero turns the markers off.
+	GapMarkerAfter time.Duration
 
 	entries []Entry
 }
@@ -192,15 +199,49 @@ func (h *History) Entries() []Entry { return append([]Entry(nil), h.entries...) 
 // display name, or someone who renames themselves "Claude", remain
 // distinguishable. Continuation lines of a multi-line message are indented,
 // so no message can start a line that looks like a new speaker's line.
+//
+// When GapMarkerAfter is set, a line such as "(3 days later)" separates two
+// messages posted at least that far apart. It starts with "(", never "[",
+// so it cannot be mistaken for a speaker's line.
 func (h *History) Render(selfName string) string {
-	var b strings.Builder
+	return strings.Join(h.lines(selfName), "\n")
+}
+
+// lines returns the rendered transcript lines, gap markers included.
+func (h *History) lines(selfName string) []string {
+	out := make([]string, 0, len(h.entries))
 	for i, e := range h.entries {
-		if i > 0 {
-			b.WriteByte('\n')
+		if i > 0 && h.GapMarkerAfter > 0 {
+			prev := h.entries[i-1].Time
+			if !prev.IsZero() && !e.Time.IsZero() {
+				if gap := e.Time.Sub(prev); gap >= h.GapMarkerAfter {
+					out = append(out, "("+describeGap(gap)+" later)")
+				}
+			}
 		}
-		b.WriteString(renderEntry(e, selfName))
+		out = append(out, renderEntry(e, selfName))
 	}
-	return b.String()
+	return out
+}
+
+// describeGap turns a duration into rough words: "45 minutes", "1 hour",
+// "5 hours", "1 day", "12 days". It rounds down; precision does not matter,
+// only the order of magnitude.
+func describeGap(d time.Duration) string {
+	plural := func(n int, unit string) string {
+		if n == 1 {
+			return "1 " + unit
+		}
+		return strconv.Itoa(n) + " " + unit + "s"
+	}
+	switch {
+	case d >= 24*time.Hour:
+		return plural(int(d/(24*time.Hour)), "day")
+	case d >= time.Hour:
+		return plural(int(d/time.Hour), "hour")
+	default:
+		return plural(int(d/time.Minute), "minute")
+	}
 }
 
 // renderEntry renders one transcript line. A reply names who it answers:
@@ -247,8 +288,8 @@ func (h *History) trim() {
 // is used.
 func (h *History) renderedSize() int {
 	n := 0
-	for _, e := range h.entries {
-		n += len([]rune(renderEntry(e, "Claude"))) + 1
+	for _, l := range h.lines("Claude") {
+		n += len([]rune(l)) + 1
 	}
 	return n
 }

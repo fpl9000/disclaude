@@ -33,6 +33,11 @@ type Config struct {
 	// Transcript budgets per conversation (see History).
 	HistoryChars   int
 	HistoryEntries int
+
+	// GapMarkerAfter is the silence after which the transcript shows a line
+	// such as "(3 days later)" (see History.GapMarkerAfter). Zero turns the
+	// markers off.
+	GapMarkerAfter time.Duration
 	MaxEntryChars  int
 
 	// Outgoing message splitting (see SplitMessage).
@@ -70,6 +75,7 @@ func DefaultConfig() Config {
 		MaxWait:                12 * time.Second,
 		HistoryChars:           24000,
 		HistoryEntries:         60,
+		GapMarkerAfter:         time.Hour,
 		MaxEntryChars:          2000,
 		MaxPieceChars:          DiscordMaxMessageChars,
 		MaxPieces:              4,
@@ -197,7 +203,7 @@ func (e *Engine) conv(m Message) *conversation {
 		c = &conversation{
 			key:       key,
 			channelID: m.ChannelID,
-			history:   NewHistory(e.cfg.HistoryChars, e.cfg.HistoryEntries, e.cfg.MaxEntryChars),
+			history:   e.newHistory(),
 		}
 		e.convs[key] = c
 	}
@@ -565,4 +571,12 @@ func (e *Engine) replyEntry(m Message) *Entry {
 		Content:    r.Content,
 		Time:       r.Time,
 	}
+}
+
+// newHistory returns an empty transcript with the configured budgets and
+// gap-marker setting.
+func (e *Engine) newHistory() *History {
+	h := NewHistory(e.cfg.HistoryChars, e.cfg.HistoryEntries, e.cfg.MaxEntryChars)
+	h.GapMarkerAfter = e.cfg.GapMarkerAfter
+	return h
 }
