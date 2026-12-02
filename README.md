@@ -2,7 +2,7 @@
 
 A standalone app to bridge an LLM into Discord as a full conversational participant.
 
-disclaude lets Claude take part in a Discord channel the way a person does. It reads everything said in the channels it is allowed in, answers when someone addresses it, and stays quiet when it has nothing useful to add. It is meant for a small, quiet server, so it is built to be cheap: it calls Claude only when there is something to answer, and it stops for the day at a spending cap.
+disclaude lets Claude take part in a Discord channel the way a person does. It reads everything said in the channels it is allowed in, answers when someone addresses it, keeps taking part in a discussion it has joined without having to be named every time, and stays quiet when it has nothing useful to add. It is meant for a small, quiet server, so it is built to be cheap: it calls Claude only when there is something to answer, and it stops for the day at a spending cap.
 
 ## Status
 

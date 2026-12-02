@@ -56,6 +56,24 @@ type Config struct {
 	// conversation before an ambient (unaddressed) message may prompt a turn.
 	AmbientCooldown time.Duration
 
+	// FollowOnWindow keeps Claude in a discussion it has been drawn into.
+	// Once Claude has answered someone who addressed it, every later message
+	// in that conversation is offered to Claude as a possible continuation,
+	// without anyone having to name Claude again, until the conversation has
+	// been quiet for this long. Each message restarts the window, and so does
+	// each of Claude's replies. Claude may still choose to stay silent, for
+	// example when people have turned to talking among themselves. An
+	// uninvited (ambient) remark does not start a follow-on window, so the
+	// ambient cooldown keeps its meaning. Zero turns follow-on off.
+	FollowOnWindow time.Duration
+
+	// FollowOnMaxSilent ends a follow-on window early: after this many
+	// follow-on turns in a row in which Claude chose silence, Claude stops
+	// following the conversation until someone addresses it again. This
+	// bounds the cost of a discussion that has moved on without Claude. Zero
+	// means no limit.
+	FollowOnMaxSilent int
+
 	// Daily caps across all conversations.
 	DailyMaxReplies int
 	DailyMaxUSD     float64
@@ -83,8 +101,10 @@ func DefaultConfig() Config {
 		UserAddressesPerWindow: 10,
 		UserWindow:             10 * time.Minute,
 		AmbientCooldown:        10 * time.Minute,
+		FollowOnWindow:         15 * time.Minute,
+		FollowOnMaxSilent:      3,
 		DailyMaxReplies:        300,
-		DailyMaxUSD:            2.00,
+		DailyMaxUSD:            1.00,
 	}
 }
 
@@ -101,8 +121,9 @@ type Stats struct {
 
 // pending is one message waiting for Claude's response.
 type pending struct {
-	msg    Message
-	direct bool
+	msg      Message
+	direct   bool
+	followOn bool // offered because Claude is following this conversation
 }
 
 // conversation is the engine's state for one channel, thread or DM.
@@ -124,6 +145,11 @@ type conversation struct {
 	stale    bool // set when a message arrives during a generation
 
 	lastReply time.Time // when Claude last posted here
+
+	// Follow-on state (see Config.FollowOnWindow). engagedUntil is zero when
+	// Claude is not following the conversation.
+	engagedUntil   time.Time
+	followOnSilent int // follow-on turns in a row in which Claude stayed silent
 }
 
 // snapshot is the input to one generation, captured under the lock.
@@ -256,6 +282,13 @@ func (e *Engine) HandleMessage(m Message) {
 		c.stale = true
 	}
 
+	// If Claude is following this conversation, this message keeps the
+	// follow-on window open.
+	engaged := e.engagedLocked(c, now)
+	if engaged {
+		c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
+	}
+
 	wantsTurn := false
 	switch d {
 	case Direct:
@@ -266,9 +299,15 @@ func (e *Engine) HandleMessage(m Message) {
 			e.stats.Limited++
 			e.logf("per-user limit: not answering a message in %s", c.key)
 		}
-	case Ambient:
-		if c.lastReply.IsZero() || now.Sub(c.lastReply) >= e.cfg.AmbientCooldown {
-			c.triggers = append(c.triggers, pending{msg: m, direct: false})
+	case Ambient, RecordOnly:
+		switch {
+		case engaged && !e.cfg.Policy.isCommand(m.Content):
+			// A possible continuation of a discussion Claude is part of.
+			// Someone else's attempt at an owner command is not one.
+			c.triggers = append(c.triggers, pending{msg: m, followOn: true})
+			wantsTurn = true
+		case d == Ambient && (c.lastReply.IsZero() || now.Sub(c.lastReply) >= e.cfg.AmbientCooldown):
+			c.triggers = append(c.triggers, pending{msg: m})
 			wantsTurn = true
 		}
 	}
@@ -280,6 +319,12 @@ func (e *Engine) HandleMessage(m Message) {
 		e.armLocked(c)
 	}
 	e.mu.Unlock()
+}
+
+// engagedLocked reports whether Claude is following conversation c at time
+// now. The caller holds e.mu.
+func (e *Engine) engagedLocked(c *conversation, now time.Time) bool {
+	return e.cfg.FollowOnWindow > 0 && !c.engagedUntil.IsZero() && !now.After(c.engagedUntil)
 }
 
 // HandleEdit applies an edited message's new text to the transcript.
@@ -387,6 +432,9 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		if p.direct {
 			req.Direct = true
 		}
+		if p.followOn {
+			req.FollowOn = true
+		}
 	}
 	return snapshot{req: req, n: len(c.triggers)}
 }
@@ -430,6 +478,16 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 
 		if reply.Silent || strings.TrimSpace(reply.Text) == "" {
 			e.stats.Silent++
+			if snap.req.FollowOn && !snap.req.Direct {
+				// Claude passed on a possible continuation. After enough of
+				// these in a row, stop following until addressed again.
+				c.followOnSilent++
+				if e.cfg.FollowOnMaxSilent > 0 && c.followOnSilent >= e.cfg.FollowOnMaxSilent {
+					c.engagedUntil = time.Time{}
+					c.followOnSilent = 0
+					e.logf("stopped following %s after %d silent turns", c.key, e.cfg.FollowOnMaxSilent)
+				}
+			}
 			e.finishLocked(c, snap.n)
 			e.mu.Unlock()
 			return
@@ -476,6 +534,11 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		}
 		if len(sentIDs) > 0 {
 			c.lastReply = now
+			if e.cfg.FollowOnWindow > 0 && (snap.req.Direct || snap.req.FollowOn) {
+				// Claude is now part of the discussion: follow it.
+				c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
+				c.followOnSilent = 0
+			}
 			e.convLimiter.Record(string(c.key), now)
 			e.daily.AddReply(now)
 			e.stats.Replies++
@@ -527,6 +590,8 @@ func (e *Engine) runCommandLocked(c *conversation, m Message) string {
 	case "forget":
 		c.history.Clear()
 		c.triggers = nil
+		c.engagedUntil = time.Time{}
+		c.followOnSilent = 0
 		return "I've forgotten this conversation's history."
 	default:
 		return "Owner commands: status, pause, resume, forget."
