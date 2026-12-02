@@ -1,5 +1,5 @@
-// Package parley is the platform-independent conversation engine for a
-// Discord bot through which Claude takes part in a channel the way a person
+// Package engine is the platform-independent conversation engine of
+// disclaude, a Discord bot through which Claude takes part in a channel the way a person
 // would: it listens to everyone, speaks when it is addressed (and, optionally,
 // when it has something worth adding), waits out bursts of messages so that
 // several people typing at once get one considered answer, and keeps a
@@ -16,9 +16,9 @@
 //     FakeClock, which makes debounce and rate-limit behaviour deterministic.
 //
 // This is the prototype that accompanies the design document "Claude in
-// Discord: design for a conversational bot". It does not change the existing
-// disbot program in any way: disbot is package main in the repository root and
-// does not import this package.
+// Discord: design for a conversational bot". It began in the fpl9000/disbot
+// repository under the working name "parley" and moved here, with its
+// history, when the bot got its own repository.
 //
 // The pieces, in the order a message flows through them:
 //
@@ -32,4 +32,4 @@
 //   - outgoing.go scrubs mass mentions and splits long replies into pieces
 //     that fit Discord's per-message length limit.
 //   - prompt.go builds the text that a real Brain sends to Claude.
-package parley
+package engine

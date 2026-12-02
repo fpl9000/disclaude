@@ -1,4 +1,4 @@
-// Command parley-sim is a terminal simulator for the parley conversation
+// Command disclaude-sim is a terminal simulator for the disclaude conversation
 // engine. It lets you play several people in one pretend Discord channel and
 // watch when and how "Claude" would answer, without Discord and without
 // calling the Claude API: the brain here is a stand-in that only describes
@@ -6,7 +6,7 @@
 //
 // Usage:
 //
-//	go run ./cmd/parley-sim
+//	go run ./cmd/disclaude-sim
 //
 // Then type lines of the form "name: message", for example:
 //
@@ -15,7 +15,7 @@
 //	alex: @claude and for a dog?
 //
 // "@claude" or the word "Claude" addresses the bot. The person named "fran"
-// is the owner and may use "!parley status|pause|resume|forget". Type
+// is the owner and may use "!disclaude status|pause|resume|forget". Type
 // "/transcript" to see what Claude would see, and "/quit" to exit.
 package main
 
@@ -28,30 +28,30 @@ import (
 	"sync/atomic"
 	"time"
 
-	"disbot/parley"
+	"github.com/fpl9000/disclaude/engine"
 )
 
 func main() {
-	policy := &parley.Policy{
+	policy := &engine.Policy{
 		BotUserID:       "bot",
 		BotName:         "Claude",
 		OwnerID:         "user-fran",
 		AllowedChannels: map[string]bool{"sim": true},
-		CommandPrefix:   "!parley",
+		CommandPrefix:   "!disclaude",
 	}
 
-	cfg := parley.DefaultConfig()
+	cfg := engine.DefaultConfig()
 	cfg.Policy = policy
-	cfg.SystemPrompt = parley.DefaultSystemPrompt("Claude", "Fran", "")
+	cfg.SystemPrompt = engine.DefaultSystemPrompt("Claude", "Fran", "")
 	cfg.QuietPeriod = 2 * time.Second // a little shorter than production, for a snappier demo
 	cfg.Logf = func(format string, args ...any) { fmt.Printf("  (log) "+format+"\n", args...) }
 
-	chat := &parley.FakeChat{OnSend: func(m parley.SentMessage) {
+	chat := &engine.FakeChat{OnSend: func(m engine.SentMessage) {
 		fmt.Printf("\n[Claude] %s\n> ", m.Text)
 	}}
 
 	// The stand-in brain: it reports what a real brain would have been asked.
-	brain := parley.BrainFunc(func(_ context.Context, req parley.Request) (parley.Reply, error) {
+	brain := engine.BrainFunc(func(_ context.Context, req engine.Request) (engine.Reply, error) {
 		time.Sleep(700 * time.Millisecond) // pretend to think
 		var who []string
 		for _, t := range req.Triggers {
@@ -62,13 +62,13 @@ func main() {
 		if !req.Direct {
 			kind = "ambient, prompted by"
 		}
-		return parley.Reply{Text: fmt.Sprintf("(stand-in reply) I'd answer %s, %s, having read %d transcript lines.",
+		return engine.Reply{Text: fmt.Sprintf("(stand-in reply) I'd answer %s, %s, having read %d transcript lines.",
 			strings.Join(who, " and "), kind, lines)}, nil
 	})
 
-	eng := parley.New(cfg, chat, brain, nil)
+	eng := engine.New(cfg, chat, brain, nil)
 
-	fmt.Println(`parley simulator. Type "name: message" (e.g. "sam: hey Claude"), "/transcript", or "/quit".`)
+	fmt.Println(`disclaude simulator. Type "name: message" (e.g. "sam: hey Claude"), "/transcript", or "/quit".`)
 	var nextID atomic.Int64
 	in := bufio.NewScanner(os.Stdin)
 	fmt.Print("> ")
@@ -88,7 +88,7 @@ func main() {
 			}
 			name, text = strings.TrimSpace(name), strings.TrimSpace(text)
 			mention := strings.Contains(strings.ToLower(text), "@claude")
-			eng.HandleMessage(parley.Message{
+			eng.HandleMessage(engine.Message{
 				ID:          fmt.Sprintf("m%d", nextID.Add(1)),
 				ChannelID:   "sim",
 				AuthorID:    "user-" + strings.ToLower(name),

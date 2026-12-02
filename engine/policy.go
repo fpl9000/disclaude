@@ -1,4 +1,4 @@
-package parley
+package engine
 
 import (
 	"regexp"
@@ -87,7 +87,7 @@ type Policy struct {
 	// recommended default.
 	AmbientChannels map[string]bool
 
-	// CommandPrefix starts an owner command, e.g. "!parley".
+	// CommandPrefix starts an owner command, e.g. "!disclaude".
 	CommandPrefix string
 
 	// nameRE caches the compiled whole-word matcher for BotName.
@@ -173,7 +173,7 @@ func (p *Policy) NamesBot(text string) bool {
 }
 
 // CommandArgs returns the words after the command prefix, e.g. ["status"]
-// for "!parley status".
+// for "!disclaude status".
 func (p *Policy) CommandArgs(text string) []string {
 	t := strings.TrimSpace(text)
 	t = strings.TrimPrefix(t, p.CommandPrefix)

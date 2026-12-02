@@ -1,4 +1,4 @@
-package parley
+package engine
 
 import (
 	"context"
@@ -153,7 +153,7 @@ type Engine struct {
 // New creates an Engine. clock may be nil, meaning RealClock.
 func New(cfg Config, chat Chat, brain Brain, clock Clock) *Engine {
 	if cfg.Policy == nil {
-		panic("parley: Config.Policy is required")
+		panic("engine: Config.Policy is required")
 	}
 	if clock == nil {
 		clock = RealClock{}

@@ -1,4 +1,4 @@
-package parley
+package engine
 
 import (
 	"context"
@@ -292,7 +292,7 @@ func TestOwnerCommands(t *testing.T) {
 	h := newHarness(t, reply("ok"), nil)
 
 	// Someone else cannot pause Claude.
-	h.eng.HandleMessage(msg("c1", "sam", "!parley pause", false))
+	h.eng.HandleMessage(msg("c1", "sam", "!disclaude pause", false))
 	h.eng.HandleMessage(msg("m1", "sam", "hey", true))
 	h.clock.Advance(5 * time.Second)
 	if n := len(h.calls()); n != 1 {
@@ -300,7 +300,7 @@ func TestOwnerCommands(t *testing.T) {
 	}
 
 	// The owner can, and gets an immediate acknowledgement.
-	h.eng.HandleMessage(msg("c2", "fran", "!parley pause", false))
+	h.eng.HandleMessage(msg("c2", "fran", "!disclaude pause", false))
 	sent := h.chat.Sent()
 	if last := sent[len(sent)-1]; !strings.HasPrefix(last.Text, "Paused") || last.ReplyTo != "c2" {
 		t.Fatalf("pause not acknowledged: %+v", last)
@@ -311,20 +311,20 @@ func TestOwnerCommands(t *testing.T) {
 		t.Fatal("answered while paused")
 	}
 
-	h.eng.HandleMessage(msg("c3", "fran", "!parley resume", false))
+	h.eng.HandleMessage(msg("c3", "fran", "!disclaude resume", false))
 	h.eng.HandleMessage(msg("m3", "sam", "hey", true))
 	h.clock.Advance(5 * time.Second)
 	if n := len(h.calls()); n != 2 {
 		t.Fatal("not answering after resume")
 	}
 
-	h.eng.HandleMessage(msg("c4", "fran", "!parley status", false))
+	h.eng.HandleMessage(msg("c4", "fran", "!disclaude status", false))
 	sent = h.chat.Sent()
 	if last := sent[len(sent)-1]; !strings.HasPrefix(last.Text, "Status: listening") {
 		t.Fatalf("status: %q", last.Text)
 	}
 
-	h.eng.HandleMessage(msg("c5", "fran", "!parley forget", false))
+	h.eng.HandleMessage(msg("c5", "fran", "!disclaude forget", false))
 	if tr := h.eng.Transcript("ch:general"); tr != "" {
 		t.Fatalf("forget left a transcript: %q", tr)
 	}
