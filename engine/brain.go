@@ -32,9 +32,14 @@ type Request struct {
 	Triggers []Message
 
 	// Direct is true when at least one trigger addressed Claude directly.
-	// When false the turn is purely ambient and staying silent is the
-	// expected, usual outcome.
 	Direct bool
+
+	// FollowOn is true when at least one trigger was offered because Claude
+	// is following the conversation (see Config.FollowOnWindow): nobody named
+	// Claude, but the message may carry on a discussion Claude is part of.
+	// When both Direct and FollowOn are false the turn is purely ambient, and
+	// staying silent is the expected, usual outcome.
+	FollowOn bool
 }
 
 // Reply is the Brain's answer.
@@ -53,10 +58,28 @@ type Reply struct {
 	CostUSD float64
 }
 
+// DefaultModel and DefaultEffort are what the production Brain will use,
+// as decided on 2026-12-02: Claude Sonnet 5.5 at medium effort (Sonnet 5.5's
+// own default is high). At Sonnet 5.5's prices ($2 per million input tokens,
+// $10 per million output tokens, $0.10 per million cache-read tokens) a reply
+// to a typical transcript costs roughly two to three cents, and a follow-on
+// turn in which Claude stays silent about one cent.
+const (
+	DefaultModel  = "claude-sonnet-5-5"
+	DefaultEffort = "medium"
+)
+
 // Brain produces Claude's side of a turn. The production implementation will
-// call the Claude Messages API (via the official Go SDK) with the system
-// prompt cached, adaptive thinking at low effort, and the web search tool, and
-// will use RenderUserTurn and ParseModelOutput from prompt.go.
+// call the Claude Messages API (via the official Go SDK) with DefaultModel at
+// DefaultEffort, the system prompt cached, the web search tool, and the
+// memory tool, and will use RenderUserTurn and ParseModelOutput from
+// prompt.go.
+//
+// The web search tool runs on Anthropic's servers. The memory tool does not:
+// Claude asks for file operations (view, create, edit, delete) under a
+// /memories directory, and the Brain carries them out on files it keeps on
+// the bot's own disk. The Brain must resolve every path Claude supplies and
+// refuse any that would leave that directory (".." or a symbolic link).
 type Brain interface {
 	Respond(ctx context.Context, req Request) (Reply, error)
 }

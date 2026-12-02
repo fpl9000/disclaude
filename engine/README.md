@@ -1,6 +1,6 @@
 # engine: the conversation engine
 
-This package is the Discord-free heart of disclaude. It decides when Claude should speak in a Discord channel and what Claude sees when it does: it listens to everyone, answers when addressed, waits out bursts so that several people typing at once get one considered answer, and keeps a separate, speaker-labelled transcript for each channel, thread and DM. The full design, including the parts not built yet, is in the design document "Claude in Discord: design for a conversational bot".
+This package is the Discord-free heart of disclaude. It decides when Claude should speak in a Discord channel and what Claude sees when it does: it listens to everyone, answers when addressed, keeps taking part in a discussion it has joined, waits out bursts so that several people typing at once get one considered answer, and keeps a separate, speaker-labelled transcript for each channel, thread and DM. The full design, including the parts not built yet, is in the design document "Claude in Discord: design for a conversational bot".
 
 ## What is here
 
@@ -8,7 +8,7 @@ This package is the Discord-free heart of disclaude. It decides when Claude shou
 |---|---|
 | `policy.go` | Decides, per message, whether to ignore it, just remember it, treat it as a direct address to Claude, treat it as ambient chatter, or run an owner command. Identity is always by user ID, never by display name. |
 | `history.go` | The bounded per-conversation transcript. Renders lines as `[Name #tag]: text`, where the tag comes from the user ID, and escapes multi-line messages so nobody can forge a line from someone else or from Claude. Discord replies are labelled (`[Sam #ab12, replying to Alex #cd34]: ...`), a replied-to message that has left the window is quoted to Claude separately, and a line such as `(3 days later)` marks a long silence. |
-| `engine.go` | Debounce (quiet period plus a maximum wait), one generation in flight per conversation, regenerate-once when the conversation moves on mid-generation, per-conversation and per-user rate limits, daily reply and spending caps, owner commands. |
+| `engine.go` | Debounce (quiet period plus a maximum wait), one generation in flight per conversation, regenerate-once when the conversation moves on mid-generation, follow-on mode (after answering someone, Claude keeps taking part until the discussion has been quiet for 15 minutes or it has stayed silent three times in a row), per-conversation and per-user rate limits, daily reply and spending caps, owner commands. |
 | `outgoing.go` | Defuses `@everyone`, `@here` and role mentions, and splits long replies into pieces under Discord's 2,000-character limit, closing and reopening code blocks across pieces. |
 | `prompt.go` | A draft system prompt, the user-turn text a real brain would send to the Claude API, and parsing of Claude's "stay silent" answer. |
 | `clock.go`, `transport.go`, `brain.go` | The three seams: time, the chat platform, and Claude. Each has a fake for tests. |
