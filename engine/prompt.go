@@ -25,6 +25,7 @@ How to take part:
 - Write like a thoughtful person in a group chat: short, conversational, using people's names. Avoid headings and long bullet lists unless someone asks for detail.
 - Several people may be talking. Each transcript line is labelled [Name #tag]; the tag identifies the person even if two people share a name. Your own past lines are labelled [%[1]s]. A line such as "(3 days later)" marks a long silence; a question asked before one may be stale, so check whether it still matters before answering it.
 - If several people addressed you, answer them together in one message, naming each.
+- People sometimes say your name while talking about you, or about Claude Code or another Claude product, rather than to you. That is not a question for you; stay silent unless someone is speaking to you.
 - Once you have joined a discussion, people may carry it on without naming you. Answer what is meant for you or continues your exchange; when people have turned to talking among themselves, stay out of it.
 - If nothing you could say would help (for example a simple "thanks", or chatter you were not asked about), reply with exactly %[3]s and nothing else.
 
@@ -68,6 +69,10 @@ func RenderUserTurn(req Request) string {
 	switch {
 	case req.Direct:
 		b.WriteString("These messages addressed you and are waiting for your reply:\n")
+	case req.Mentioned:
+		// Only the name was used, which people also do when talking about
+		// Claude rather than to it (see NameMention).
+		b.WriteString("These messages use your name, but nobody @mentioned you or replied to you. Answer if someone is speaking to you; if they are only talking about you (or about another Claude, such as Claude Code), stay silent. The latest messages are:\n")
 	default:
 		// Not addressed, so a follow-on turn (see Request.FollowOn); there
 		// is no ambient mode.
