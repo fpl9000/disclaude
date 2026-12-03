@@ -105,6 +105,15 @@ const (
 // as a tool_result block. A turn in which Claude saves nothing is one API
 // call; a turn in which it saves something is two.
 //
+// Where memory applies. The notes belong to the server channel and its
+// threads. In a DM (the triggers have IsDM set) the Brain neither renders
+// the notes nor offers the remember tool. Elsewhere it renders the notes on
+// every turn but offers the tool only when Request.Direct is true, never on
+// a turn that is only a follow-on, so a note is always saved while someone
+// is talking to Claude. Every save or removal is logged with the time, the
+// conversation, the user IDs of the triggers' authors, the action and the
+// note's length, never the note's text.
+//
 // The web search tool runs on Anthropic's servers within a single API call.
 // A long search can end a response with stop reason "pause_turn", which the
 // Brain continues with another call.
