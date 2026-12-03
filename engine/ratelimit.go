@@ -112,6 +112,30 @@ func (b *DailyBudget) AddReply(now time.Time) {
 	b.replies++
 }
 
+// RemainingUSD returns how much of today's spending cap is left, never less
+// than zero. It returns 0 when there is no spending cap (MaxUSD <= 0); the
+// caller must check MaxUSD to tell the two apart.
+func (b *DailyBudget) RemainingUSD(now time.Time) float64 {
+	b.roll(now)
+	if b.MaxUSD <= 0 || b.usd >= b.MaxUSD {
+		return 0
+	}
+	return b.MaxUSD - b.usd
+}
+
+// Snapshot returns today's counts in the form saved to the state file.
+func (b *DailyBudget) Snapshot(now time.Time) BudgetState {
+	b.roll(now)
+	return BudgetState{Day: b.day, Replies: b.replies, USD: b.usd}
+}
+
+// Restore loads counts saved by Snapshot. Counts saved on an earlier day are
+// discarded the next time the budget is used, because roll sees that the day
+// has changed; counts from today carry on where they left off.
+func (b *DailyBudget) Restore(s BudgetState) {
+	b.day, b.replies, b.usd = s.Day, s.Replies, s.USD
+}
+
 // Today returns today's reply count and estimated spend.
 func (b *DailyBudget) Today(now time.Time) (int, float64) {
 	b.roll(now)

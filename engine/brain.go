@@ -1,6 +1,9 @@
 package engine
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // Request is what the engine asks the Brain to respond to.
 type Request struct {
@@ -39,6 +42,13 @@ type Request struct {
 	// Claude, but the message may carry on a discussion Claude is part of.
 	// Every turn has Direct, FollowOn or both set; there is no ambient mode.
 	FollowOn bool
+
+	// BudgetUSD is how much of today's spending cap is left when the turn
+	// starts. The Brain must not spend more than this in the turn (see
+	// Brain). Zero means there is no spending cap; when there is a cap, a
+	// turn only starts while some of it is left, so BudgetUSD is then
+	// greater than zero.
+	BudgetUSD float64
 }
 
 // Reply is the Brain's answer.
@@ -51,11 +61,21 @@ type Reply struct {
 	// message that people meant for each other rather than for Claude).
 	Silent bool
 
-	// CostUSD is the estimated cost of producing this reply, computed by the
-	// Brain from the token usage the API reports and the model's prices. The
-	// engine adds it to the daily budget whether or not anything was sent.
+	// CostUSD is the estimated cost of the whole turn: the sum over every
+	// API call the Brain made for it (one per round of its tool loop),
+	// computed from the token usage each response reports and the model's
+	// prices, plus server-side tool fees such as web search ($10 per 1,000
+	// searches). The Brain must fill it in even when it also returns an
+	// error, counting every call that was billed, because the engine adds it
+	// to the daily budget whether or not anything was sent.
 	CostUSD float64
 }
+
+// ErrBudgetExhausted is returned by a Brain (possibly wrapped) when it
+// stopped a turn early because the next API call could take the turn's cost
+// past Request.BudgetUSD. The engine then posts nothing and counts the turn
+// as withheld by limits rather than as an error.
+var ErrBudgetExhausted = errors.New("daily spending limit reached")
 
 // DefaultModel and DefaultEffort are what the production Brain will use,
 // as decided on 2026-12-02: Claude Sonnet 5.5 at medium effort (Sonnet 5.5's
@@ -79,6 +99,16 @@ const (
 // /memories directory, and the Brain carries them out on files it keeps on
 // the bot's own disk. The Brain must resolve every path Claude supplies and
 // refuse any that would leave that directory (".." or a symbolic link).
+//
+// Cost contract. One turn can make several API calls, because each memory
+// tool operation and each round of web searching is another round trip. The
+// engine checks the daily budget only before a turn starts, so the Brain
+// enforces it within the turn: before each API call after the first, it
+// compares the cost so far with Request.BudgetUSD and, if that is used up
+// (or the next call is likely to exceed it), stops and returns
+// ErrBudgetExhausted together with the CostUSD spent so far. It also caps
+// the number of rounds per turn, so a confused tool loop cannot run on even
+// when there is no spending cap.
 type Brain interface {
 	Respond(ctx context.Context, req Request) (Reply, error)
 }
