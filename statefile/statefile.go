@@ -1,10 +1,8 @@
 // Package statefile stores the disclaude engine's State in a small JSON file.
 //
-// The file is replaced atomically on every save: the new contents are
-// written to a temporary file in the same directory, flushed to disk, and
-// then renamed over the old file. os.Rename replaces an existing file on
-// Windows as well as on Unix, so a crash leaves either the old file or the
-// new one, never a half-written one.
+// The file is replaced atomically on every save (see package atomicfile),
+// so a crash leaves either the old file or the new one, never a
+// half-written one.
 package statefile
 
 import (
@@ -13,9 +11,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 
 	"github.com/fpl9000/disclaude/engine"
+	"github.com/fpl9000/disclaude/internal/atomicfile"
 )
 
 // Store implements engine.StateStore on top of one JSON file.
@@ -57,40 +55,8 @@ func (s Store) Save(st engine.State) error {
 		return fmt.Errorf("encoding state: %w", err)
 	}
 	data = append(data, '\n')
-
-	dir := filepath.Dir(s.Path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("creating state directory: %w", err)
+	if err := atomicfile.WriteFile(s.Path, data); err != nil {
+		return fmt.Errorf("saving state: %w", err)
 	}
-	// The temporary file must be in the same directory so the rename stays
-	// on one volume and is atomic.
-	tmp, err := os.CreateTemp(dir, filepath.Base(s.Path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("creating temporary state file: %w", err)
-	}
-	tmpName := tmp.Name()
-	// On any failure below, remove the temporary file.
-	ok := false
-	defer func() {
-		if !ok {
-			tmp.Close()
-			os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("writing temporary state file: %w", err)
-	}
-	// Flush to disk before the rename, so a power loss cannot leave the
-	// renamed file empty.
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("flushing temporary state file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing temporary state file: %w", err)
-	}
-	if err := os.Rename(tmpName, s.Path); err != nil {
-		return fmt.Errorf("replacing state file: %w", err)
-	}
-	ok = true
 	return nil
 }
