@@ -14,7 +14,10 @@
 //	sam: Claude, what's a good name for a cat?
 //	alex: @claude and for a dog?
 //
-// "@claude" or the word "Claude" addresses the bot. The person named "fran"
+// "@claude" addresses the bot directly and starts follow-on mode. The word
+// "Claude" alone is a softer mention: the bot is told it was named and may
+// stay silent, and answering it does not start follow-on mode. The person
+// named "fran"
 // is the owner and may use "!disclaude status|pause|resume|forget". Type
 // "/transcript" to see what Claude would see, and "/quit" to exit.
 package main
@@ -59,7 +62,11 @@ func main() {
 		}
 		lines := strings.Count(req.Transcript, "\n") + 1
 		kind := "addressed by"
-		if !req.Direct {
+		switch {
+		case req.Direct:
+		case req.Mentioned:
+			kind = "mentioned by name (not @mentioned) by"
+		default:
 			kind = "following the discussion, prompted by"
 		}
 		return engine.Reply{Text: fmt.Sprintf("(stand-in reply) I'd answer %s, %s, having read %d transcript lines.",

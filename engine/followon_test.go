@@ -10,11 +10,12 @@ import (
 // it, it keeps taking part in the discussion without being named every time,
 // until the conversation goes quiet or Claude passes several times in a row.
 
-// startDiscussion has sam address Claude in #general and waits for Claude's
-// answer.
+// startDiscussion has sam @mention Claude in #general and waits for
+// Claude's answer. (Using the name alone would not start following; see
+// TestNameMentionDoesNotStartFollowing.)
 func startDiscussion(t *testing.T, h *harness) {
 	t.Helper()
-	h.eng.HandleMessage(msg("d1", "sam", "Claude, what should we play tonight?", false))
+	h.eng.HandleMessage(msg("d1", "sam", "@Claude what should we play tonight?", true))
 	h.clock.Advance(4 * time.Second)
 	if len(h.chat.Sent()) != 1 {
 		t.Fatalf("setup: Claude did not answer the direct question (sent %d)", len(h.chat.Sent()))

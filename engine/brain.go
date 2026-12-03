@@ -34,13 +34,20 @@ type Request struct {
 	// different people. The reply is sent as a Discord reply to the last one.
 	Triggers []Message
 
-	// Direct is true when at least one trigger addressed Claude directly.
+	// Direct is true when at least one trigger addressed Claude directly (a
+	// DM, an @mention or a reply to Claude).
 	Direct bool
+
+	// Mentioned is true when at least one trigger used Claude's name as a
+	// word without otherwise addressing it (see NameMention). Claude is told
+	// it was mentioned, which is not necessarily the same as being asked.
+	Mentioned bool
 
 	// FollowOn is true when at least one trigger was offered because Claude
 	// is following the conversation (see Config.FollowOnWindow): nobody named
 	// Claude, but the message may carry on a discussion Claude is part of.
-	// Every turn has Direct, FollowOn or both set; there is no ambient mode.
+	// Every turn has at least one of Direct, Mentioned and FollowOn set;
+	// there is no ambient mode.
 	FollowOn bool
 
 	// BudgetUSD is how much of today's spending cap is left when the turn
@@ -108,9 +115,9 @@ const (
 // Where memory applies. The notes belong to the server channel and its
 // threads. In a DM (the triggers have IsDM set) the Brain neither renders
 // the notes nor offers the remember tool. Elsewhere it renders the notes on
-// every turn but offers the tool only when Request.Direct is true, never on
-// a turn that is only a follow-on, so a note is always saved while someone
-// is talking to Claude. Every save or removal is logged with the time, the
+// every turn but offers the tool only when Request.Direct or
+// Request.Mentioned is true, never on a turn that is only a follow-on, so a
+// note is always saved while someone is talking to Claude. Every save or removal is logged with the time, the
 // conversation, the user IDs of the triggers' authors, the action and the
 // note's length, never the note's text.
 //

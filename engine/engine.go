@@ -48,8 +48,9 @@ type Config struct {
 	// ConvRepliesPerMinute caps Claude's replies in any one conversation.
 	ConvRepliesPerMinute int
 
-	// UserAddressesPerWindow caps how many direct addresses from one person
-	// are answered within UserWindow, so one person cannot monopolise Claude.
+	// UserAddressesPerWindow caps how many direct addresses and name mentions
+	// from one person are answered within UserWindow, so one person cannot
+	// monopolise Claude.
 	UserAddressesPerWindow int
 	UserWindow             time.Duration
 
@@ -123,9 +124,10 @@ type Stats struct {
 
 // pending is one message waiting for Claude's response.
 type pending struct {
-	msg      Message
-	direct   bool
-	followOn bool // offered because Claude is following this conversation
+	msg       Message
+	direct    bool
+	mentioned bool // used Claude's name without otherwise addressing it
+	followOn  bool // offered because Claude is following this conversation
 }
 
 // conversation is the engine's state for one channel, thread or DM.
@@ -348,6 +350,18 @@ func (e *Engine) HandleMessage(m Message) {
 			e.stats.Limited++
 			e.logf("per-user limit: not answering a message in %s", c.key)
 		}
+	case NameMention:
+		// A soft address: offered to Claude, charged to the sender like a
+		// direct address, and also a follow-on trigger when Claude is
+		// already following, so that a reply to it keeps the window open.
+		// On its own it never starts following.
+		if e.userLimiter.Take(m.AuthorID, now) {
+			c.triggers = append(c.triggers, pending{msg: m, mentioned: true, followOn: engaged})
+			wantsTurn = true
+		} else {
+			e.stats.Limited++
+			e.logf("per-user limit: not answering a message in %s", c.key)
+		}
 	case RecordOnly:
 		if engaged && !e.cfg.Policy.isCommand(m.Content) {
 			// A possible continuation of a discussion Claude is part of.
@@ -478,6 +492,9 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		if p.direct {
 			req.Direct = true
 		}
+		if p.mentioned {
+			req.Mentioned = true
+		}
 		if p.followOn {
 			req.FollowOn = true
 		}
@@ -600,7 +617,9 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		}
 		if len(sentIDs) > 0 {
 			if e.cfg.FollowOnWindow > 0 && (snap.req.Direct || snap.req.FollowOn) {
-				// Claude is now part of the discussion: follow it.
+				// Claude is now part of the discussion: follow it. A turn
+				// prompted only by name mentions has neither flag set, so
+				// it does not start following.
 				c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
 				c.followOnSilent = 0
 			}

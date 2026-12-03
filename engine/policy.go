@@ -20,10 +20,18 @@ const (
 	// conversation (see Config.FollowOnWindow).
 	RecordOnly
 
-	// Direct: the message addresses Claude (a DM, an @mention, a reply to one
-	// of Claude's messages, or Claude's name used as a word). Answered,
-	// subject to rate limits.
+	// Direct: the message unmistakably addresses Claude (a DM, an @mention,
+	// or a reply to one of Claude's messages). Answered, subject to rate
+	// limits, and a reply to it starts follow-on mode.
 	Direct
+
+	// NameMention: the message uses Claude's name as a word but does not
+	// otherwise address it ("hey Claude, ..." but also "I tried Claude Code
+	// yesterday"). It is offered to Claude, which is told it was mentioned,
+	// not necessarily asked, and may stay silent. A reply to it does not
+	// start follow-on mode, so talk about Claude does not pull Claude into a
+	// discussion.
+	NameMention
 
 	// OwnerCommand: an administrative command from the owner (status, pause,
 	// resume, forget). Handled by the engine, never sent to Claude.
@@ -39,6 +47,8 @@ func (d Decision) String() string {
 		return "RecordOnly"
 	case Direct:
 		return "Direct"
+	case NameMention:
+		return "NameMention"
 	case OwnerCommand:
 		return "OwnerCommand"
 	}
@@ -54,7 +64,7 @@ type Policy struct {
 	BotUserID string
 
 	// BotName is the name people use to address Claude in text (e.g.
-	// "Claude"). Using it as a whole word counts as a direct address.
+	// "Claude"). Using it as a whole word is a NameMention, a soft address.
 	BotName string
 
 	// OwnerID is the user ID of the person who runs the bot. Only this user
@@ -126,8 +136,13 @@ func (p *Policy) Classify(m Message) Decision {
 	// A reply to one of Claude's messages counts whether the adapter set
 	// RepliesToBot or only supplied the replied-to message.
 	repliesToBot := m.RepliesToBot || (m.ReplyTo != nil && p.BotUserID != "" && m.ReplyTo.AuthorID == p.BotUserID)
-	if m.IsDM || m.MentionsBot || repliesToBot || p.NamesBot(m.Content) {
+	if m.IsDM || m.MentionsBot || repliesToBot {
 		return Direct
+	}
+	// The name alone is a soft address: people also say "Claude" when
+	// talking about Claude rather than to it.
+	if p.NamesBot(m.Content) {
+		return NameMention
 	}
 
 	return RecordOnly
