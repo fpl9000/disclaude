@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -75,6 +76,11 @@ type Config struct {
 	DailyMaxReplies int
 	DailyMaxUSD     float64
 	Location        *time.Location // time zone for "daily"; nil means UTC
+
+	// State persists the daily budget and the pause flag across restarts
+	// (see StateStore). nil means nothing is persisted, which tests and the
+	// simulator use: every start then begins unpaused with a fresh budget.
+	State StateStore
 
 	// Logf receives one line per notable event. Message content is never
 	// logged. nil means log.Printf.
@@ -167,7 +173,11 @@ type Engine struct {
 	userLimiter *WindowLimiter
 	daily       DailyBudget
 	paused      bool
-	stats       Stats
+	// stateErr explains why the engine started paused when the state file
+	// could not be loaded; it is shown by the status command and cleared by
+	// resume.
+	stateErr string
+	stats    Stats
 }
 
 // New creates an Engine. clock may be nil, meaning RealClock.
@@ -184,7 +194,7 @@ func New(cfg Config, chat Chat, brain Brain, clock Clock) *Engine {
 	if cfg.SelfName == "" {
 		cfg.SelfName = "Claude"
 	}
-	return &Engine{
+	e := &Engine{
 		cfg:         cfg,
 		chat:        chat,
 		brain:       brain,
@@ -193,6 +203,51 @@ func New(cfg Config, chat Chat, brain Brain, clock Clock) *Engine {
 		convLimiter: NewWindowLimiter(cfg.ConvRepliesPerMinute, time.Minute),
 		userLimiter: NewWindowLimiter(cfg.UserAddressesPerWindow, cfg.UserWindow),
 		daily:       DailyBudget{MaxReplies: cfg.DailyMaxReplies, MaxUSD: cfg.DailyMaxUSD, Location: cfg.Location},
+	}
+	e.loadState()
+	return e
+}
+
+// loadState restores the persisted budget and pause flag. If the state
+// cannot be loaded, the engine starts paused instead of with a fresh daily
+// budget, so that a damaged state file can never reset the spending cap
+// without the owner noticing. Nothing is written back until the owner
+// resumes (or pauses) the bot, so the damaged file stays in place for
+// inspection and every restart before then also starts paused.
+func (e *Engine) loadState() {
+	if e.cfg.State == nil {
+		return
+	}
+	st, err := e.cfg.State.Load()
+	if err != nil {
+		e.paused = true
+		e.stateErr = "the state file could not be read"
+		e.logf("starting paused: %v", err)
+		return
+	}
+	e.daily.Restore(st.Budget)
+	e.paused = st.Paused
+	if e.paused {
+		e.logf("starting paused, as the owner left it")
+	}
+}
+
+// saveStateLocked writes the persisted fields after a change. The caller
+// holds e.mu, which keeps saves in order; at this bot's volume (at most a
+// few saves a minute) holding the lock during a small file write is fine.
+// A failed save is logged and otherwise ignored: the in-memory budget still
+// applies until the next restart.
+func (e *Engine) saveStateLocked() {
+	if e.cfg.State == nil {
+		return
+	}
+	st := State{
+		Version: StateVersion,
+		Budget:  e.daily.Snapshot(e.clock.Now()),
+		Paused:  e.paused,
+	}
+	if err := e.cfg.State.Save(st); err != nil {
+		e.logf("saving state failed: %v", err)
 	}
 }
 
@@ -416,6 +471,7 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		Transcript:   c.history.Render(e.cfg.SelfName),
 		Quoted:       RenderEntries(c.history.Quoted(MaxQuotedMessages), e.cfg.SelfName),
 		SelfName:     e.cfg.SelfName,
+		BudgetUSD:    e.daily.RemainingUSD(e.clock.Now()),
 	}
 	for _, p := range c.triggers {
 		req.Triggers = append(req.Triggers, p.msg)
@@ -445,7 +501,17 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		now := e.clock.Now()
 		e.stats.Turns++
 		e.daily.AddCost(now, reply.CostUSD)
+		e.saveStateLocked()
 
+		if errors.Is(err, ErrBudgetExhausted) {
+			// The Brain stopped its tool loop because the next API call
+			// would have gone over the remaining budget.
+			e.stats.Limited++
+			e.logf("daily spending limit reached during a turn in %s", c.key)
+			e.finishLocked(c, snap.n)
+			e.mu.Unlock()
+			return
+		}
 		if err != nil {
 			e.stats.Errors++
 			e.logf("brain error in %s: %v", c.key, err)
@@ -458,12 +524,22 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		// answer a conversation that has moved on. Redo it once with the
 		// newer transcript; never more, so a busy channel cannot trap the
 		// engine in a loop.
+		//
+		// A regeneration is a second Brain call, so it must fit the budget
+		// too. If the first call used up the day's budget, post the draft
+		// as it is: it has already been paid for, and sending it costs
+		// nothing more.
 		if c.stale && attempt == 0 {
-			c.stale = false
-			e.stats.Regenerated++
-			snap = e.snapshotLocked(c)
-			e.mu.Unlock()
-			continue
+			if out, why := e.daily.Exhausted(now); out {
+				e.logf("%s: not regenerating in %s; posting the first draft", why, c.key)
+				c.stale = false
+			} else {
+				c.stale = false
+				e.stats.Regenerated++
+				snap = e.snapshotLocked(c)
+				e.mu.Unlock()
+				continue
+			}
 		}
 
 		if reply.Silent || strings.TrimSpace(reply.Text) == "" {
@@ -530,6 +606,7 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 			}
 			e.convLimiter.Record(string(c.key), now)
 			e.daily.AddReply(now)
+			e.saveStateLocked()
 			e.stats.Replies++
 		}
 		e.finishLocked(c, snap.n)
@@ -567,14 +644,20 @@ func (e *Engine) runCommandLocked(c *conversation, m Message) string {
 		state := "listening"
 		if e.paused {
 			state = "paused"
+			if e.stateErr != "" {
+				state = "paused because " + e.stateErr + " (resuming starts today's budget from zero)"
+			}
 		}
 		return fmt.Sprintf("Status: %s. Today: %d replies, about $%.2f spent. Since start: %d messages seen, %d replies, %d silent turns, %d withheld by limits, %d errors.",
 			state, replies, usd, e.stats.Seen, e.stats.Replies, e.stats.Silent, e.stats.Limited, e.stats.Errors)
 	case "pause":
 		e.paused = true
+		e.saveStateLocked()
 		return "Paused. I'll keep listening but won't reply until you resume me."
 	case "resume":
 		e.paused = false
+		e.stateErr = ""
+		e.saveStateLocked()
 		return "Resumed."
 	case "forget":
 		c.history.Clear()

@@ -1,6 +1,6 @@
 # Claude in Discord: design for a conversational bot
 
-Nov 27, 2026, updated Dec 2, 2026 · Francis Litterio
+Nov 27, 2026, updated Dec 3, 2026 · Francis Litterio
 
 **Contents**
 
@@ -17,6 +17,7 @@ Nov 27, 2026, updated Dec 2, 2026 · Francis Litterio
    - [An alternative considered: reply chains as the history](#an-alternative-considered-reply-chains-as-the-history)
 8. [Identity, safety and trust](#identity-safety-and-trust)
 9. [Cost, hosting and operations](#cost-hosting-and-operations)
+   - [The state file](#the-state-file)
 10. [Staged implementation plan](#staged-implementation-plan)
 11. [Decisions](#decisions)
     - [Decision log](#decision-log)
@@ -161,7 +162,7 @@ The dashed box is the program. The highlighted engine is the part that is genuin
 
 **Conversation engine (built, package `engine`).** This is where the "different problem" from disbot is solved. It keeps a transcript per conversation (one per channel, one per thread, one per DM), decides for every incoming message whether Claude should consider replying, including whether Claude is following a discussion ([Follow-on mode](#follow-on-mode)), waits out bursts so that three people typing at once get one considered answer instead of three, enforces per-conversation, per-user and daily limits, and splits long replies into Discord-sized pieces. It has no network access and no Discord dependency, and it takes its clock as a parameter, so every rule is unit-tested deterministically with a fake clock and a fake chat.
 
-**Brain (not built yet).** This is a Go interface with one method: given the system prompt, the rendered multi-speaker transcript, the messages that triggered the turn and whether the turn is a direct address or a follow-on, return either reply text or an explicit decision to stay silent, plus the turn's estimated cost. The production implementation calls the Claude Messages API through the official Go SDK (`github.com/anthropics/anthropic-sdk-go`, major version 2), with model `claude-sonnet-5-5`, adaptive thinking at `medium` effort, a cached system prompt, the web search tool, and the memory tool. The Go SDK has no memory-tool helper, so the brain runs the tool loop itself: when Claude asks to view or change a memory file, the brain carries out the request on the bot's memory folder and sends the result back, until Claude produces its answer. Keeping the brain behind an interface means the model, the effort level, or even the whole backend (for example Managed Agents later, or a cheap model that only decides whether to speak) can change without touching the engine.
+**Brain (not built yet).** This is a Go interface with one method: given the system prompt, the rendered multi-speaker transcript, the messages that triggered the turn and whether the turn is a direct address or a follow-on, return either reply text or an explicit decision to stay silent, plus the turn's estimated cost. The production implementation calls the Claude Messages API through the official Go SDK (`github.com/anthropics/anthropic-sdk-go`, major version 2), with model `claude-sonnet-5-5`, adaptive thinking at `medium` effort, a cached system prompt, the web search tool, and the memory tool. The Go SDK has no memory-tool helper, so the brain runs the tool loop itself: when Claude asks to view or change a memory file, the brain carries out the request on the bot's memory folder and sends the result back, until Claude produces its answer. Because that loop can make several API calls in one turn, the brain also owns the turn's cost: the engine tells it how much of the day's spending cap is left, and the brain reports the cost of every call it made, server-side tool fees included, and stops early if the next call would go over ([What it would cost to run](#what-it-would-cost-to-run)). Keeping the brain behind an interface means the model, the effort level, or even the whole backend (for example Managed Agents later, or a cheap model that only decides whether to speak) can change without touching the engine.
 
 ### One message, start to finish
 
@@ -225,8 +226,8 @@ After following stops, Claude speaks again only when someone addresses it, which
 | Per-conversation reply limit (6 replies a minute) | Counts every reply Claude posts in the conversation, follow-on replies included. A turn that would exceed it is dropped silently. Silent turns do not count, because nothing is posted. |
 | Per-user limit (10 direct addresses in 10 minutes) | Applies to direct addresses only. Follow-on triggers are never charged to the person who wrote them. |
 | Daily reply cap (300) | Counts follow-on replies like any other reply; silent turns do not count. |
-| Daily spending cap ($1.00) | Counts the cost of every turn, including silent follow-on turns, which still cost a model call. When the cap is reached, Claude stops taking turns of any kind until the next day. |
-| Owner pause | Stops all turns, follow-on turns included. |
+| Daily spending cap ($1.00) | Counts the cost of every turn, including silent follow-on turns, which still cost a model call. When the cap is reached, Claude stops taking turns of any kind until the next day. The day's spending survives a restart ([The state file](#the-state-file)). |
+| Owner pause | Stops all turns, follow-on turns included, and survives a restart. |
 
 **What the person sees.** The engine shows the typing indicator at the start of every turn, follow-on turns included, before it knows whether Claude will speak.
 
@@ -294,7 +295,7 @@ Threads need no special treatment. A Discord thread is already a scoped conversa
 
 There are two kinds of limit, and disclaude's own are deliberately much stricter than Discord's.
 
-**disclaude's own limits** exist to protect the channel's patience and Fran's wallet. By default: at most 6 replies per minute in any one conversation; at most 10 direct addresses from any one person answered in 10 minutes (so one enthusiastic user cannot monopolise Claude); at most 300 replies a day across all conversations; and at most $1.00 of estimated spend a day, computed from the token usage the API reports with every response. When a limit is hit, Claude goes quiet in that scope rather than posting an error, and the owner can see why with the status command. Per-user limits apply to direct addresses only; follow-on messages are never charged to the person who wrote them ([Follow-on mode](#follow-on-mode) shows how each limit applies there).
+**disclaude's own limits** exist to protect the channel's patience and Fran's wallet. By default: at most 6 replies per minute in any one conversation; at most 10 direct addresses from any one person answered in 10 minutes (so one enthusiastic user cannot monopolise Claude); at most 300 replies a day across all conversations; and at most $1.00 of estimated spend a day, computed from the token usage the API reports with every response. When a limit is hit, Claude goes quiet in that scope rather than posting an error, and the owner can see why with the status command. The two daily totals are saved in the state file, so stopping and restarting the bot does not reset them ([The state file](#the-state-file)); the per-minute and per-person windows live only in memory, since they span minutes and a restart takes about that long. Per-user limits apply to direct addresses only; follow-on messages are never charged to the person who wrote them ([Follow-on mode](#follow-on-mode) shows how each limit applies there).
 
 **Discord's limits** (documented: a global limit of 50 REST requests per second, per-route limits that are typically per channel, and an IP ban after 10,000 invalid requests in ten minutes; plus 120 Gateway sends per minute) are far above anything disclaude's own caps allow. The adapter still serialises sends per channel, honours every HTTP 429 response's `retry_after` value, and never retries a 4xx error blindly, which is what keeps a misconfigured bot from drifting into the invalid-request ban.
 
@@ -339,7 +340,7 @@ Two secrets matter: the Discord bot token (which lets anyone holding it act as t
 
 ### Privacy and data handling
 
-Discord's Developer Policy forbids using message content to train models and limits use of the data to the app's stated purpose. The design follows that by keeping as little as possible: transcripts live only in memory and vanish on restart; logs record that a message arrived and whether Claude replied, not what was said (content logging is an off-by-default debugging switch); deleted messages are removed from the transcript. The one persistent store is the bot's memory folder on its own disk, which holds only short notes Claude chooses to keep ("the group meets on Thursdays"), and which Fran can read, edit or erase. Messages are sent to Anthropic's API to generate replies; Anthropic's commercial terms say API inputs are not used for training by default (prior knowledge; worth confirming in the current terms).
+Discord's Developer Policy forbids using message content to train models and limits use of the data to the app's stated purpose. The design follows that by keeping as little as possible: transcripts live only in memory and vanish on restart; logs record that a message arrived and whether Claude replied, not what was said (content logging is an off-by-default debugging switch); deleted messages are removed from the transcript. Two things persist on the bot's own disk. One is the memory folder, which holds only short notes Claude chooses to keep ("the group meets on Thursdays"), and which Fran can read, edit or erase. The other is the state file, which holds the day's reply count, the day's estimated spend and whether the owner paused Claude, and nothing anyone said ([The state file](#the-state-file)). Messages are sent to Anthropic's API to generate replies; Anthropic's commercial terms say API inputs are not used for training by default (prior knowledge; worth confirming in the current terms).
 
 The people in the channel are told before Claude joins that an AI will be reading along, and everyone in the server is an adult: Fran does not allow anyone under 18 to join (Discord's own minimum age is 13) ([Decisions](#decisions)).
 
@@ -371,7 +372,13 @@ Assumptions for one reply: about 6,000 input tokens (persona, the recent transcr
 
 At this server's volume, a few turns on a typical day, the expected cost is $1 to $3 a month, under Fran's $5 ceiling. Web searches carry a separate per-search fee on top of tokens ($10 per 1,000 searches); with most replies not searching, that is a small addition. Follow-on turns cost money even when Claude stays silent, which is why follow-on mode ends after three silent turns in a row.
 
-The engine enforces the $1.00 daily spending cap from the cost the brain reports for each turn. When the cap is reached, Claude simply stops taking turns until the next day and tells the owner why on request. The API key's own spending limit in the Anthropic Console is a second, independent backstop that Fran can set.
+The engine enforces the $1.00 daily spending cap from the cost the brain reports for each turn. When the cap is reached, Claude simply stops taking turns until the next day and tells the owner why on request. Three details keep the cap honest:
+
+- **It survives restarts.** The day's total is saved in the state file after every turn, so a restart in the middle of the day (a crash, a reboot, the laptop waking up) carries on from the saved total instead of starting again from zero ([The state file](#the-state-file)).
+- **It holds inside a turn.** A single turn can make several API calls, one per round of the memory tool or of web searching, and the engine only checks the cap before a turn starts. So the engine passes the remaining budget to the brain with each turn (`Request.BudgetUSD`), and the brain checks it before every call after the first. If the budget is spent, or the next call is likely to exceed it, the brain stops, posts nothing, and returns `ErrBudgetExhausted` with what it has spent; the engine counts that turn as withheld by limits, not as an error. The brain also caps the number of rounds per turn, so a confused tool loop cannot run on even without a cap.
+- **The reported cost is the whole turn.** The brain's `CostUSD` is the sum over every API call in the turn, computed from the usage each response reports, plus server-side tool fees such as web search ($10 per 1,000 searches). It is reported even when the turn fails, because the failed calls were billed too. And when people keep talking while Claude is thinking, the engine regenerates the reply only if the budget still allows a second call; otherwise it posts the first draft, which has already been paid for.
+
+The spending limit Fran can set on his API account in the Anthropic Console is a coarser, independent backstop. Giving the bot an API key of its own, with a limit of its own, was considered and left out ([Decision log](#decision-log)).
 
 ### Where it runs
 
@@ -392,14 +399,50 @@ Go compiles disclaude into a single executable with no runtime to install, and i
 
 - **Reconnects.** discordgo reconnects and resumes the Gateway session automatically after network drops. Restarts are throttled with a back-off, because Discord allows only 1,000 Gateway logins (Identify calls) per 24 hours and resets the bot token if a crash loop exceeds that (documented).
 - **Logs.** One line per event (message seen, reply sent or withheld and why, cost, rate limits hit), without message content by default.
-- **Owner status.** `!disclaude status` reports replies and estimated spend today, and whether Claude is paused.
+- **Owner status.** `!disclaude status` reports replies and estimated spend today, and whether Claude is paused. If the bot started paused because its state file could not be read, status says so.
 - **Kill switch.** `!disclaude pause` and `resume`, plus the ordinary option of stopping the process or removing the bot from the server.
+
+### The state file
+
+The state file is what disclaude keeps between runs, other than Claude's memory files. It exists so that stopping and starting the bot cannot reset the daily spending cap or silently undo the owner's pause.
+
+**Name and location.** It is called `state.json` and lives in the bot's data folder, next to the memory folder. The data folder is set in disclaude's configuration; by default it is `disclaude` under Go's per-user configuration directory, which is `%AppData%\disclaude` on Fran's Windows laptop and `~/.config/disclaude` on Linux. The folder is created on the first save. On Linux it and the file are readable only by Fran's account; `%AppData%` is already private to his Windows account.
+
+**Format.** A small JSON document with a version number, so a later version of disclaude can recognise and upgrade an older file:
+
+```json
+{
+  "version": 1,
+  "budget": {
+    "day": "2026-12-03",
+    "replies": 7,
+    "usd": 0.21
+  },
+  "paused": false
+}
+```
+
+`day` is the calendar day the counts belong to, in the configured time zone (America/New_York). When disclaude starts on a later day, the saved counts are simply discarded and the new day starts from zero. `usd` is the estimated spend, counting every brain call, silent and failed turns included; `replies` counts only replies actually posted.
+
+**When it is written.** After every brain call (the spend changed), after every posted reply, and on the owner's pause and resume commands. At this server's volume that is a few small writes a day.
+
+**How it is written.** Atomically: the new contents go to a temporary file in the same folder, are flushed to disk, and the temporary file is then renamed over `state.json`. A rename within one folder replaces the old file in a single step, on Windows as well as Linux, so a crash or power cut during a save leaves either the old file or the new one, never a half-written one.
+
+**If it cannot be read.** A missing file just means a first run. A file that exists but cannot be read or parsed, or that a newer disclaude wrote, makes the bot start **paused** rather than with a fresh budget, because a damaged file must not quietly reset the spending cap. The log and the status command say why. The damaged file is left alone, so every restart stays paused, until Fran either fixes it or sends `!disclaude resume`, which writes a fresh file and starts the day's budget from zero.
+
+**What is deliberately not in it.**
+
+- **Transcripts.** Conversation text stays in memory only, so that a message someone deletes really disappears and the file never holds what anyone said ([Privacy and data handling](#privacy-and-data-handling)). After a restart, history comes back from Discord by backfill.
+- **Rate-limit windows and follow-on state.** These span minutes; after a restart it is reasonable for them to start fresh.
+- **A per-conversation catch-up marker.** Missed-mention catch-up needs to know the last message the bot saw in each conversation. That would belong in this file, but it arrives with the Discord adapter in stage 2 and is designed there.
+
+**In the code.** The engine does no file I/O itself. It reads and writes its state through a two-method interface, `StateStore` (`Load` and `Save`), so its tests use an in-memory fake. The package `statefile` implements that interface with the JSON file described here, using only Go's standard library. The simulator keeps no state.
 
 ## Staged implementation plan
 
 Each stage ends with something Fran can try and either keep or stop. Nothing reaches the server's other members until stage 3.
 
-1. **Engine (done).** The Discord-free conversation engine described in the architecture and conversation sections: policy, per-conversation transcripts with speaker tags and time-gap markers, reply labels and quoting, debounce and turn-taking, regenerate-once, follow-on mode, rate limits and daily budgets, mention scrubbing, message splitting, owner commands, and a draft system prompt. It uses only Go's standard library and has 55 unit tests (about 93% statement coverage, also clean under the race detector) built on fake Discord, fake Claude and fake clock implementations. A terminal simulator, `cmd/disclaude-sim`, lets Fran play several people in a pretend channel and watch when Claude would answer, at no cost. It began in the disbot repository and moved to fpl9000/disclaude with its history; follow-on mode arrived in disclaude pull request 1.
+1. **Engine (done).** The Discord-free conversation engine described in the architecture and conversation sections: policy, per-conversation transcripts with speaker tags and time-gap markers, reply labels and quoting, debounce and turn-taking, regenerate-once, follow-on mode, rate limits and daily budgets that survive restarts through the state file, mention scrubbing, message splitting, owner commands, and a draft system prompt. It uses only Go's standard library and has 66 unit tests (about 93% statement coverage, also clean under the race detector) built on fake Discord, fake Claude and fake clock implementations. A terminal simulator, `cmd/disclaude-sim`, lets Fran play several people in a pretend channel and watch when Claude would answer, at no cost. It began in the disbot repository and moved to fpl9000/disclaude with its history; follow-on mode arrived in disclaude pull request 1.
 2. **Owner-only bot in a private test channel.** Fran does the Discord setup described below. Then two pieces are added: the Discord adapter (discordgo, the four intents, sending with restricted `allowed_mentions`, typing indicator, 429 handling, history backfill and missed-mention catch-up) and the real brain (Claude Messages API through the official Go SDK, Claude Sonnet 5.5 at medium effort, cached system prompt, web search, the memory tool with its path checks, cost computed from reported usage). In this stage Claude answers only Fran, in one channel. The goal is to check tone, latency and real cost per turn, including follow-on turns.
 3. **The server's members, in Fran's server.** The allowlist opens to the members of `#mars-hotel`. Thread support, backfill and catch-up are tried for real. Persona and limits are adjusted from what people actually do.
 4. **Optional extras, one at a time, each on Fran's say-so.** Owner commands to show or clear the memory files; a cheap model deciding whether Claude should speak in follow-on turns; reacting with an emoji instead of a message where that is the more natural response.
@@ -415,6 +458,7 @@ Choices Fran has made, newest first. Each one settles an open question or a poin
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| Dec 2, 2026 | The daily budget and the owner's pause are saved in a state file, so a restart cannot reset the spending cap. The brain enforces the remaining budget inside its tool loop and reports the cost of the whole turn. The bot does not get an API key of its own. | Fran's choices on review issue 2. The engine checked the cap only before a turn and kept the day's total in memory, so a restart or a long tool loop could overspend. See [The state file](#the-state-file). |
 | Dec 2, 2026 | The bot joins only one channel in Fran's server, `#mars-hotel` (the server is themed after the Grateful Dead), and the threads started in it. | Fran's choice; it was the last open point about where Claude speaks. |
 | Dec 2, 2026 | Everyone in the server is an adult. Fran does not allow anyone under 18 to join. | Fran's answer; it settles the age question for the persona and the privacy defaults. |
 | Dec 2, 2026 | The bot has its own repository, fpl9000/disclaude, and the program is called disclaude: package engine, simulator cmd/disclaude-sim, owner command !disclaude. The prototype moved there with its commit history. disbot is no longer used in this project, and its draft pull request 1 was closed unmerged. | Fran's change. |
