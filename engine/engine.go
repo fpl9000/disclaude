@@ -502,16 +502,36 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 	return snapshot{req: req, n: len(c.triggers)}
 }
 
-// runTurn performs one turn: typing indicator, Brain call (regenerating once
-// if the conversation moved on meanwhile), then sending. It is called
-// without e.mu held.
+// runTurn performs one turn: typing indicator (on direct turns only), Brain
+// call (regenerating once if the conversation moved on meanwhile), then
+// sending. It is called without e.mu held.
 func (e *Engine) runTurn(c *conversation, snap snapshot) {
 	ctx := context.Background()
-	if err := e.chat.Typing(ctx, c.channelID); err != nil {
-		e.logf("typing indicator failed in %s: %v", c.key, err)
+
+	// The typing indicator is shown only when someone addressed Claude
+	// directly, because then an answer is expected and usually comes.
+	// Follow-on turns and name mentions often end in silence, and showing
+	// "Claude is typing" before saying nothing reads as a glitch and draws
+	// attention to Claude in exactly the turns where it chose to stay out.
+	// The indicator is stopped before the first piece is sent (posting
+	// clears it on Discord anyway) and whenever the turn ends.
+	var stopTyping func()
+	startTyping := func() {
+		if stopTyping == nil && snap.req.Direct {
+			stopTyping = e.chat.Typing(ctx, c.channelID)
+		}
 	}
+	endTyping := func() {
+		if stopTyping != nil {
+			stopTyping()
+		}
+	}
+	defer endTyping()
 
 	for attempt := 0; ; attempt++ {
+		// A regenerated turn may have become direct (someone addressed
+		// Claude while it was thinking), so check again on each attempt.
+		startTyping()
 		reply, err := e.brain.Respond(ctx, snap.req)
 
 		e.mu.Lock()
@@ -577,6 +597,7 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		}
 		pieces := SplitMessage(ScrubMentions(reply.Text), e.cfg.MaxPieceChars, e.cfg.MaxPieces)
 		e.mu.Unlock()
+		endTyping()
 
 		// Send outside the lock: sending can be slow and must not block
 		// incoming messages. The first piece is a Discord reply to the last

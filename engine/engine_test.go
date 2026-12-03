@@ -82,6 +82,9 @@ func TestDirectAddressWaitsForQuietPeriod(t *testing.T) {
 	if h.chat.TypingCount("general") != 1 {
 		t.Fatal("typing indicator not shown")
 	}
+	if h.chat.TypingActive("general") {
+		t.Fatal("typing indicator still running after the reply was sent")
+	}
 }
 
 // Three messages in quick succession, from two people, get one answer that
