@@ -10,7 +10,6 @@ func testPolicy() *Policy {
 		OwnerID:         "fran",
 		AllowedGuilds:   map[string]bool{"g1": true},
 		AllowedChannels: map[string]bool{"general": true, "lounge": true},
-		AmbientChannels: map[string]bool{"lounge": true},
 		AllowedBots:     map[string]bool{"friendlybot": true},
 		CommandPrefix:   "!disclaude",
 	}
@@ -37,8 +36,8 @@ func TestClassify(t *testing.T) {
 		{"wrong guild", with(func(m *Message) { m.GuildID = "g2"; m.MentionsBot = true }), Ignore},
 		{"wrong channel", with(func(m *Message) { m.ChannelID = "secret"; m.MentionsBot = true }), Ignore},
 		{"thread in allowed channel", with(func(m *Message) { m.ChannelID = "t1"; m.ParentID = "general"; m.MentionsBot = true }), Direct},
-		{"ambient channel chatter", with(func(m *Message) { m.ChannelID = "lounge"; m.Content = "anyone up?" }), Ambient},
-		{"ambient thread chatter", with(func(m *Message) { m.ChannelID = "t2"; m.ParentID = "lounge"; m.Content = "hm" }), Ambient},
+		{"chatter in another allowed channel", with(func(m *Message) { m.ChannelID = "lounge"; m.Content = "anyone up?" }), RecordOnly},
+		{"chatter in a thread", with(func(m *Message) { m.ChannelID = "t2"; m.ParentID = "lounge"; m.Content = "hm" }), RecordOnly},
 		{"owner command", with(func(m *Message) { m.AuthorID = "fran"; m.Content = "!disclaude status" }), OwnerCommand},
 		{"command from someone else", with(func(m *Message) { m.Content = "!disclaude pause" }), RecordOnly},
 		{"prefix not a word", with(func(m *Message) { m.AuthorID = "fran"; m.Content = "!disclaudex" }), RecordOnly},

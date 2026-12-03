@@ -60,7 +60,7 @@ func main() {
 		lines := strings.Count(req.Transcript, "\n") + 1
 		kind := "addressed by"
 		if !req.Direct {
-			kind = "ambient, prompted by"
+			kind = "following the discussion, prompted by"
 		}
 		return engine.Reply{Text: fmt.Sprintf("(stand-in reply) I'd answer %s, %s, having read %d transcript lines.",
 			strings.Join(who, " and "), kind, lines)}, nil

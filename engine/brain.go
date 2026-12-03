@@ -37,8 +37,7 @@ type Request struct {
 	// FollowOn is true when at least one trigger was offered because Claude
 	// is following the conversation (see Config.FollowOnWindow): nobody named
 	// Claude, but the message may carry on a discussion Claude is part of.
-	// When both Direct and FollowOn are false the turn is purely ambient, and
-	// staying silent is the expected, usual outcome.
+	// Every turn has Direct, FollowOn or both set; there is no ambient mode.
 	FollowOn bool
 }
 
@@ -48,8 +47,8 @@ type Reply struct {
 	Text string
 
 	// Silent means Claude decided that saying nothing is the right response
-	// (for example to a "thanks" at the end of an exchange, or to an ambient
-	// message it has nothing useful to add to).
+	// (for example to a "thanks" at the end of an exchange, or to a follow-on
+	// message that people meant for each other rather than for Claude).
 	Silent bool
 
 	// CostUSD is the estimated cost of producing this reply, computed by the

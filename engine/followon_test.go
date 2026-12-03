@@ -10,8 +10,8 @@ import (
 // it, it keeps taking part in the discussion without being named every time,
 // until the conversation goes quiet or Claude passes several times in a row.
 
-// startDiscussion has sam address Claude in #general (where ambient mode is
-// off) and waits for Claude's answer.
+// startDiscussion has sam address Claude in #general and waits for Claude's
+// answer.
 func startDiscussion(t *testing.T, h *harness) {
 	t.Helper()
 	h.eng.HandleMessage(msg("d1", "sam", "Claude, what should we play tonight?", false))
@@ -111,24 +111,6 @@ func TestFollowOnReplyResetsSilences(t *testing.T) {
 	// Calls 2 and 3 silent, 4 answers (reset), 5 and 6 silent: still following.
 	if n := len(h.calls()); n != 6 {
 		t.Fatalf("got %d brain calls, want 6", n)
-	}
-}
-
-// An uninvited (ambient) remark does not start a follow-on window, so the
-// ambient cooldown still applies.
-func TestAmbientRemarkDoesNotStartFollowOn(t *testing.T) {
-	h := newHarness(t, reply("Fun fact!"), nil)
-	lounge := func(id string) Message {
-		m := msg(id, "sam", "chatting", false)
-		m.ChannelID = "lounge"
-		return m
-	}
-	h.eng.HandleMessage(lounge("a1"))
-	h.clock.Advance(5 * time.Second)
-	h.eng.HandleMessage(lounge("a2"))
-	h.clock.Advance(time.Minute)
-	if n := len(h.calls()); n != 1 {
-		t.Fatalf("got %d brain calls, want 1", n)
 	}
 }
 

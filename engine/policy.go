@@ -14,19 +14,16 @@ const (
 	Ignore Decision = iota
 
 	// RecordOnly: added to the transcript so Claude has context later, but
-	// not answered. Claude's own messages and ordinary chatter in
-	// non-ambient channels land here.
+	// not answered. Claude's own messages and ordinary chatter that does not
+	// address Claude land here. The engine may still offer such chatter to
+	// Claude as a possible continuation when Claude is following the
+	// conversation (see Config.FollowOnWindow).
 	RecordOnly
 
 	// Direct: the message addresses Claude (a DM, an @mention, a reply to one
 	// of Claude's messages, or Claude's name used as a word). Answered,
 	// subject to rate limits.
 	Direct
-
-	// Ambient: ordinary chatter in a channel where ambient mode is on. A
-	// candidate for an uninvited contribution, subject to a cooldown and to
-	// Claude deciding it has something worth saying.
-	Ambient
 
 	// OwnerCommand: an administrative command from the owner (status, pause,
 	// resume, forget). Handled by the engine, never sent to Claude.
@@ -42,8 +39,6 @@ func (d Decision) String() string {
 		return "RecordOnly"
 	case Direct:
 		return "Direct"
-	case Ambient:
-		return "Ambient"
 	case OwnerCommand:
 		return "OwnerCommand"
 	}
@@ -82,11 +77,6 @@ type Policy struct {
 	// other forever.
 	AllowedBots map[string]bool
 
-	// AmbientChannels lists channels (or parent channels of threads) where
-	// Claude may join in without being addressed. Empty means nowhere, the
-	// recommended default.
-	AmbientChannels map[string]bool
-
 	// CommandPrefix starts an owner command, e.g. "!disclaude".
 	CommandPrefix string
 
@@ -97,7 +87,9 @@ type Policy struct {
 
 // Classify decides what to do with a message. The order of checks matters:
 // identity first (self, other bots), then location (allowlists), then intent
-// (commands, direct address, ambient).
+// (commands, direct address). There is deliberately no ambient mode: Claude
+// never joins a conversation uninvited, only continues one it was drawn into
+// (follow-on mode, decided by the engine rather than here).
 func (p *Policy) Classify(m Message) Decision {
 	// Claude's own messages, echoed back by the Gateway: remember, never answer.
 	if p.BotUserID != "" && m.AuthorID == p.BotUserID {
@@ -138,10 +130,6 @@ func (p *Policy) Classify(m Message) Decision {
 		return Direct
 	}
 
-	// Ambient chatter, only where ambient mode is switched on.
-	if p.AmbientChannels[m.ChannelID] || (m.ParentID != "" && p.AmbientChannels[m.ParentID]) {
-		return Ambient
-	}
 	return RecordOnly
 }
 

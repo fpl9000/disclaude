@@ -23,7 +23,9 @@
 // The pieces, in the order a message flows through them:
 //
 //   - policy.go decides what kind of message this is (ignore, record only,
-//     a direct address to Claude, an ambient message, or an owner command).
+//     a direct address to Claude, or an owner command; plain chatter is
+//     recorded and, while Claude is following a discussion, offered to it
+//     as a possible continuation).
 //   - history.go keeps the bounded per-conversation transcript and renders it
 //     with stable speaker tags, escaping anything that tries to forge a line.
 //   - engine.go debounces, enforces one generation in flight per

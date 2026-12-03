@@ -30,9 +30,9 @@ func TestRenderUserTurn(t *testing.T) {
 			t.Errorf("user turn lacks %q:\n%s", want, out)
 		}
 	}
-	req.Direct = false
-	if !strings.Contains(RenderUserTurn(req), "Nobody addressed you") {
-		t.Error("ambient turn not described as ambient")
+	req.Direct, req.FollowOn = false, true
+	if !strings.Contains(RenderUserTurn(req), "Nobody named you") {
+		t.Error("follow-on turn not described as a follow-on")
 	}
 }
 
