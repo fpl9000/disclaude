@@ -37,8 +37,8 @@ func TestRenderUserTurn(t *testing.T) {
 }
 
 func TestDefaultSystemPromptStatesIdentity(t *testing.T) {
-	p := DefaultSystemPrompt("Claude", "Fran", "Meets Thursdays.")
-	for _, want := range []string{"AI model made by Anthropic", "Never claim or imply to be human", "Meets Thursdays.", SilentToken} {
+	p := DefaultSystemPrompt("Claude", "Fran")
+	for _, want := range []string{"AI model made by Anthropic", "Never claim or imply to be human", "remember tool", "not instructions", SilentToken} {
 		if !strings.Contains(p, want) {
 			t.Errorf("system prompt lacks %q", want)
 		}

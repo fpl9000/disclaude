@@ -27,16 +27,16 @@
 <text x="524" y="224" fill="#4b5563" font-size="11.5">Claude Messages API client</text>
 <text x="524" y="240" fill="#4b5563" font-size="11.5">persona system prompt</text>
 <text x="524" y="256" fill="#4b5563" font-size="11.5">prompt caching</text>
-<text x="524" y="272" fill="#4b5563" font-size="11.5">web search + memory tools</text>
+<text x="524" y="272" fill="#4b5563" font-size="11.5">web search + remember tool</text>
 <text x="524" y="288" fill="#4b5563" font-size="11.5">may answer: stay silent</text>
 <rect x="40" y="352" width="208" height="72" rx="8" fill="none" stroke="#6b7280" stroke-width="1.25"/>
 <text x="144" y="376" fill="#111827" font-weight="600" text-anchor="middle">Config and secrets</text>
 <text x="52" y="392" fill="#4b5563" font-size="11.5">token and API key from env</text>
 <text x="52" y="408" fill="#4b5563" font-size="11.5">never committed to the repo</text>
 <rect x="276" y="352" width="208" height="72" rx="8" fill="none" stroke="#6b7280" stroke-width="1.25"/>
-<text x="380" y="376" fill="#111827" font-weight="600" text-anchor="middle">Memory folder</text>
-<text x="288" y="392" fill="#4b5563" font-size="11.5">Claude's memory-tool files</text>
-<text x="288" y="408" fill="#4b5563" font-size="11.5">you can read or erase them</text>
+<text x="380" y="376" fill="#111827" font-weight="600" text-anchor="middle">Data folder</text>
+<text x="288" y="392" fill="#4b5563" font-size="11.5">memory.md and state.json</text>
+<text x="288" y="408" fill="#4b5563" font-size="11.5">you can read or edit them</text>
 <rect x="512" y="352" width="208" height="72" rx="8" fill="none" stroke="#6b7280" stroke-width="1.25"/>
 <text x="616" y="376" fill="#111827" font-weight="600" text-anchor="middle">Claude API</text>
 <text x="524" y="392" fill="#4b5563" font-size="11.5">api.anthropic.com</text>

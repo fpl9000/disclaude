@@ -42,7 +42,7 @@ func main() {
 
 	cfg := engine.DefaultConfig()
 	cfg.Policy = policy
-	cfg.SystemPrompt = engine.DefaultSystemPrompt("Claude", "Fran", "")
+	cfg.SystemPrompt = engine.DefaultSystemPrompt("Claude", "Fran")
 	cfg.QuietPeriod = 2 * time.Second // a little shorter than production, for a snappier demo
 	cfg.Logf = func(format string, args ...any) { fmt.Printf("  (log) "+format+"\n", args...) }
 

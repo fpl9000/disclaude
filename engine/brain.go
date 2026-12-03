@@ -91,24 +91,32 @@ const (
 // Brain produces Claude's side of a turn. The production implementation will
 // call the Claude Messages API (via the official Go SDK) with DefaultModel at
 // DefaultEffort, the system prompt cached, the web search tool, and the
-// memory tool, and will use RenderUserTurn and ParseModelOutput from
-// prompt.go.
+// bot's own "remember" tool, and will use RenderUserTurn and
+// ParseModelOutput from prompt.go.
 //
-// The web search tool runs on Anthropic's servers. The memory tool does not:
-// Claude asks for file operations (view, create, edit, delete) under a
-// /memories directory, and the Brain carries them out on files it keeps on
-// the bot's own disk. The Brain must resolve every path Claude supplies and
-// refuse any that would leave that directory (".." or a symbolic link).
+// Memory. The Brain does not use Anthropic's memory tool, because listing it
+// makes the API tell Claude to read its memory directory before anything
+// else, which would cost an extra round trip on nearly every turn. Instead
+// it reads the memory file (package memory) at the start of each turn,
+// puts memory.Store.Render's block before RenderUserTurn's text in the user
+// turn, and offers the remember tool (memory.ToolName, ToolDescription and
+// ToolInputSchema, sent with "strict": true). When Claude calls it, the
+// Brain applies the call with memory.Store.ApplyJSON and returns the result
+// as a tool_result block. A turn in which Claude saves nothing is one API
+// call; a turn in which it saves something is two.
 //
-// Cost contract. One turn can make several API calls, because each memory
-// tool operation and each round of web searching is another round trip. The
-// engine checks the daily budget only before a turn starts, so the Brain
-// enforces it within the turn: before each API call after the first, it
-// compares the cost so far with Request.BudgetUSD and, if that is used up
-// (or the next call is likely to exceed it), stops and returns
-// ErrBudgetExhausted together with the CostUSD spent so far. It also caps
-// the number of rounds per turn, so a confused tool loop cannot run on even
-// when there is no spending cap.
+// The web search tool runs on Anthropic's servers within a single API call.
+// A long search can end a response with stop reason "pause_turn", which the
+// Brain continues with another call.
+//
+// Cost contract. One turn can therefore make several API calls: one per
+// remember round trip and per paused search. The engine checks the daily
+// budget only before a turn starts, so the Brain enforces it within the
+// turn: before each API call after the first, it compares the cost so far
+// with Request.BudgetUSD and, if that is used up (or the next call is likely
+// to exceed it), stops and returns ErrBudgetExhausted together with the
+// CostUSD spent so far. It also caps the number of rounds per turn, so a
+// confused tool loop cannot run on even when there is no spending cap.
 type Brain interface {
 	Respond(ctx context.Context, req Request) (Reply, error)
 }
