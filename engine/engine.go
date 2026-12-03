@@ -52,19 +52,16 @@ type Config struct {
 	UserAddressesPerWindow int
 	UserWindow             time.Duration
 
-	// AmbientCooldown is the minimum time since Claude last spoke in a
-	// conversation before an ambient (unaddressed) message may prompt a turn.
-	AmbientCooldown time.Duration
-
 	// FollowOnWindow keeps Claude in a discussion it has been drawn into.
 	// Once Claude has answered someone who addressed it, every later message
 	// in that conversation is offered to Claude as a possible continuation,
 	// without anyone having to name Claude again, until the conversation has
 	// been quiet for this long. Each message restarts the window, and so does
 	// each of Claude's replies. Claude may still choose to stay silent, for
-	// example when people have turned to talking among themselves. An
-	// uninvited (ambient) remark does not start a follow-on window, so the
-	// ambient cooldown keeps its meaning. Zero turns follow-on off.
+	// example when people have turned to talking among themselves. Only a
+	// reply to a direct address (or to an earlier follow-on message) opens or
+	// extends the window. Zero turns follow-on off, so that Claude answers
+	// only when addressed.
 	FollowOnWindow time.Duration
 
 	// FollowOnMaxSilent ends a follow-on window early: after this many
@@ -100,7 +97,6 @@ func DefaultConfig() Config {
 		ConvRepliesPerMinute:   6,
 		UserAddressesPerWindow: 10,
 		UserWindow:             10 * time.Minute,
-		AmbientCooldown:        10 * time.Minute,
 		FollowOnWindow:         15 * time.Minute,
 		FollowOnMaxSilent:      3,
 		DailyMaxReplies:        300,
@@ -143,8 +139,6 @@ type conversation struct {
 	// Generation state: at most one Brain call per conversation at a time.
 	inFlight bool
 	stale    bool // set when a message arrives during a generation
-
-	lastReply time.Time // when Claude last posted here
 
 	// Follow-on state (see Config.FollowOnWindow). engagedUntil is zero when
 	// Claude is not following the conversation.
@@ -299,15 +293,11 @@ func (e *Engine) HandleMessage(m Message) {
 			e.stats.Limited++
 			e.logf("per-user limit: not answering a message in %s", c.key)
 		}
-	case Ambient, RecordOnly:
-		switch {
-		case engaged && !e.cfg.Policy.isCommand(m.Content):
+	case RecordOnly:
+		if engaged && !e.cfg.Policy.isCommand(m.Content) {
 			// A possible continuation of a discussion Claude is part of.
 			// Someone else's attempt at an owner command is not one.
 			c.triggers = append(c.triggers, pending{msg: m, followOn: true})
-			wantsTurn = true
-		case d == Ambient && (c.lastReply.IsZero() || now.Sub(c.lastReply) >= e.cfg.AmbientCooldown):
-			c.triggers = append(c.triggers, pending{msg: m})
 			wantsTurn = true
 		}
 	}
@@ -533,7 +523,6 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 			c.history.Add(ent)
 		}
 		if len(sentIDs) > 0 {
-			c.lastReply = now
 			if e.cfg.FollowOnWindow > 0 && (snap.req.Direct || snap.req.FollowOn) {
 				// Claude is now part of the discussion: follow it.
 				c.engagedUntil = now.Add(e.cfg.FollowOnWindow)

@@ -63,10 +63,10 @@ func RenderUserTurn(req Request) string {
 	switch {
 	case req.Direct:
 		b.WriteString("These messages addressed you and are waiting for your reply:\n")
-	case req.FollowOn:
-		b.WriteString("Nobody named you, but you have been taking part in this conversation, so these messages may be meant for you or may carry on your exchange. Answer if they do; if people have turned to talking among themselves, stay silent. The latest messages are:\n")
 	default:
-		b.WriteString("Nobody addressed you. You may add something only if it is genuinely useful or welcome; otherwise stay silent. The latest messages are:\n")
+		// Not addressed, so a follow-on turn (see Request.FollowOn); there
+		// is no ambient mode.
+		b.WriteString("Nobody named you, but you have been taking part in this conversation, so these messages may be meant for you or may carry on your exchange. Answer if they do; if people have turned to talking among themselves, stay silent. The latest messages are:\n")
 	}
 	for _, t := range req.Triggers {
 		fmt.Fprintf(&b, "- [%s #%s]: %s\n", cleanName(t.AuthorName), SpeakerTag(t.AuthorID), escapeContent(truncateRunes(t.Content, 300)))

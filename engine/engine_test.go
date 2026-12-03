@@ -130,56 +130,17 @@ func TestMaxWaitCapsDebounce(t *testing.T) {
 	}
 }
 
-func TestAmbientIsOffByDefault(t *testing.T) {
+// Chatter that does not address Claude is recorded for context but not
+// answered (there is no ambient mode).
+func TestUnaddressedChatterIsRecordedNotAnswered(t *testing.T) {
 	h := newHarness(t, reply("unwanted"), nil)
 	h.eng.HandleMessage(msg("m1", "sam", "anyone seen my keys?", false))
 	h.clock.Advance(time.Minute)
 	if len(h.calls()) != 0 || len(h.chat.Sent()) != 0 {
-		t.Fatal("answered unaddressed chatter in a non-ambient channel")
+		t.Fatal("answered chatter that did not address Claude")
 	}
 	if !strings.Contains(h.eng.Transcript("ch:general"), "my keys") {
 		t.Fatal("chatter was not recorded for context")
-	}
-}
-
-// In an ambient channel Claude may speak, may choose silence, and observes a
-// cooldown after it has spoken.
-func TestAmbientCooldownAndSilence(t *testing.T) {
-	h := newHarness(t, func(_ *harness, req Request, call int) (Reply, error) {
-		if req.Direct {
-			t.Error("ambient turn marked as direct")
-		}
-		if call == 2 {
-			return Reply{Silent: true}, nil
-		}
-		return Reply{Text: "Fun fact!"}, nil
-	}, nil)
-	lounge := func(id string) Message {
-		m := msg(id, "sam", "chatting", false)
-		m.ChannelID = "lounge"
-		return m
-	}
-
-	h.eng.HandleMessage(lounge("a1"))
-	h.clock.Advance(5 * time.Second)
-	if len(h.chat.Sent()) != 1 {
-		t.Fatal("first ambient turn did not post")
-	}
-
-	h.eng.HandleMessage(lounge("a2")) // within the cooldown
-	h.clock.Advance(time.Minute)
-	if len(h.calls()) != 1 {
-		t.Fatal("ambient turn taken during the cooldown")
-	}
-
-	h.clock.Advance(10 * time.Minute)
-	h.eng.HandleMessage(lounge("a3")) // after the cooldown; brain chooses silence
-	h.clock.Advance(5 * time.Second)
-	if len(h.calls()) != 2 || len(h.chat.Sent()) != 1 {
-		t.Fatalf("calls=%d sent=%d, want 2 and 1", len(h.calls()), len(h.chat.Sent()))
-	}
-	if s := h.eng.Stats(); s.Silent != 1 {
-		t.Fatalf("silent turns = %d", s.Silent)
 	}
 }
 
