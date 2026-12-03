@@ -18,12 +18,12 @@ Nov 27, 2026, updated Dec 2, 2026 · Francis Litterio
 8. [Identity, safety and trust](#identity-safety-and-trust)
 9. [Cost, hosting and operations](#cost-hosting-and-operations)
 10. [Staged implementation plan](#staged-implementation-plan)
-11. [Decisions and remaining questions](#decisions-and-remaining-questions)
-    - [Decisions](#decisions)
+11. [Decisions](#decisions)
+    - [Decision log](#decision-log)
 
 ## Summary
 
-disclaude is an always-on Go program, in its own repository (fpl9000/disclaude), that joins Fran's Discord server as a bot account, listens in the channels he allows, and uses the Claude API to take part in the conversation the way a thoughtful person in the room would. It answers when spoken to, and once it has answered someone it stays in that discussion without having to be named in every message, until the discussion goes quiet or moves on without it ([Follow-on mode](#follow-on-mode)). It never joins a conversation uninvited: there is no ambient mode.
+disclaude is an always-on Go program, in its own repository (fpl9000/disclaude), that joins Fran's Discord server as a bot account, listens in the one channel he allows (`#mars-hotel`), and uses the Claude API to take part in the conversation the way a thoughtful person in the room would. It answers when spoken to, and once it has answered someone it stays in that discussion without having to be named in every message, until the discussion goes quiet or moves on without it ([Follow-on mode](#follow-on-mode)). It never joins a conversation uninvited: there is no ambient mode.
 
 The program has three layers. A thin **Discord adapter** (discordgo) holds the Gateway WebSocket connection and makes REST calls. A **conversation engine**, written in plain Go with no Discord or Anthropic dependency, decides *whether* and *when* to speak, keeps a multi-speaker transcript per channel and per thread, enforces rate and cost limits, and splits long replies into Discord-sized messages. A **brain** turns a transcript into either a reply or a deliberate silence, by calling the Claude Messages API with Claude Sonnet 5.5, adaptive thinking at medium effort, prompt caching, the server-side web search tool, and the API's memory tool, whose files the bot keeps on its own disk ([Where Claude's memory lives](#where-claudes-memory-lives)).
 
@@ -252,7 +252,7 @@ After a restart the in-memory transcripts are empty, so the adapter backfills a 
 
 ### A small, quiet server
 
-disclaude is for Fran's own Discord server: about 10 former co-workers, and days can pass with no message at all. Three things follow from that.
+disclaude is for Fran's own Discord server, a Grateful Dead-themed server of about 10 former co-workers, all adults, where days can pass with no message at all. The bot joins one channel there, `#mars-hotel`, and its threads. Three things follow from that.
 
 - **Time gaps are shown.** The transcript gets a line such as `(3 days later)` between two messages posted at least an hour apart (configurable, zero turns it off). The line starts with `(`, so it can never pass for a speaker's line, and it counts toward the transcript's size budget. The system prompt tells Claude that a question asked before such a gap may be stale. This is built.
 - **Backfill after a restart is standard, not optional.** A 60-message window may hold a month of this server's talk, but it lives only in memory. So the first time a conversation is addressed after startup, the adapter fetches its last 50 messages through REST (this needs the Read Message History permission) before the engine runs. Not built yet, because it needs the Discord adapter.
@@ -341,7 +341,7 @@ Two secrets matter: the Discord bot token (which lets anyone holding it act as t
 
 Discord's Developer Policy forbids using message content to train models and limits use of the data to the app's stated purpose. The design follows that by keeping as little as possible: transcripts live only in memory and vanish on restart; logs record that a message arrived and whether Claude replied, not what was said (content logging is an off-by-default debugging switch); deleted messages are removed from the transcript. The one persistent store is the bot's memory folder on its own disk, which holds only short notes Claude chooses to keep ("the group meets on Thursdays"), and which Fran can read, edit or erase. Messages are sent to Anthropic's API to generate replies; Anthropic's commercial terms say API inputs are not used for training by default (prior knowledge; worth confirming in the current terms).
 
-The people in the channel are told before Claude joins that an AI will be reading along ([Decisions](#decisions)). Whether anyone under 18 is in the server (Discord's minimum age is 13) is still open.
+The people in the channel are told before Claude joins that an AI will be reading along, and everyone in the server is an adult: Fran does not allow anyone under 18 to join (Discord's own minimum age is 13) ([Decisions](#decisions)).
 
 ### Where Claude's memory lives
 
@@ -401,25 +401,22 @@ Each stage ends with something Fran can try and either keep or stop. Nothing rea
 
 1. **Engine (done).** The Discord-free conversation engine described in the architecture and conversation sections: policy, per-conversation transcripts with speaker tags and time-gap markers, reply labels and quoting, debounce and turn-taking, regenerate-once, follow-on mode, rate limits and daily budgets, mention scrubbing, message splitting, owner commands, and a draft system prompt. It uses only Go's standard library and has 55 unit tests (about 93% statement coverage, also clean under the race detector) built on fake Discord, fake Claude and fake clock implementations. A terminal simulator, `cmd/disclaude-sim`, lets Fran play several people in a pretend channel and watch when Claude would answer, at no cost. It began in the disbot repository and moved to fpl9000/disclaude with its history; follow-on mode arrived in disclaude pull request 1.
 2. **Owner-only bot in a private test channel.** Fran does the Discord setup described below. Then two pieces are added: the Discord adapter (discordgo, the four intents, sending with restricted `allowed_mentions`, typing indicator, 429 handling, history backfill and missed-mention catch-up) and the real brain (Claude Messages API through the official Go SDK, Claude Sonnet 5.5 at medium effort, cached system prompt, web search, the memory tool with its path checks, cost computed from reported usage). In this stage Claude answers only Fran, in one channel. The goal is to check tone, latency and real cost per turn, including follow-on turns.
-3. **The server's members, in Fran's server.** The allowlist opens to the chosen channel's members. Thread support, backfill and catch-up are tried for real. Persona and limits are adjusted from what people actually do.
+3. **The server's members, in Fran's server.** The allowlist opens to the members of `#mars-hotel`. Thread support, backfill and catch-up are tried for real. Persona and limits are adjusted from what people actually do.
 4. **Optional extras, one at a time, each on Fran's say-so.** Owner commands to show or clear the memory files; a cheap model deciding whether Claude should speak in follow-on turns; reacting with an emoji instead of a message where that is the more natural response.
 5. **Always-on hosting, if wanted.** Move disclaude to an always-on Linux box or small cloud server, run it as a service with restart back-off, and document setup, secrets and the kill switch in the README.
 
-## Decisions and remaining questions
+## Decisions
 
-### Remaining questions
+All ten questions this design originally asked Fran were answered by Dec 2, 2026, and the answers are folded into the sections above.
 
-The ten questions this design originally asked Fran were all answered by Dec 2, 2026, and the answers are recorded in [Decisions](#decisions) below and folded into the sections above. Two smaller points are still open:
-
-1. **Which channel.** Claude joins Fran's server; which channel there is still to be chosen. A channel set aside for Claude is the gentle start.
-2. **Age.** Whether anyone under 18 is in the server.
-
-### Decisions
+### Decision log
 
 Choices Fran has made, newest first. Each one settles an open question or a point the design left open.
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| Dec 2, 2026 | The bot joins only one channel in Fran's server, `#mars-hotel` (the server is themed after the Grateful Dead), and the threads started in it. | Fran's choice; it was the last open point about where Claude speaks. |
+| Dec 2, 2026 | Everyone in the server is an adult. Fran does not allow anyone under 18 to join. | Fran's answer; it settles the age question for the persona and the privacy defaults. |
 | Dec 2, 2026 | The bot has its own repository, fpl9000/disclaude, and the program is called disclaude: package engine, simulator cmd/disclaude-sim, owner command !disclaude. The prototype moved there with its commit history. disbot is no longer used in this project, and its draft pull request 1 was closed unmerged. | Fran's change. |
 | Dec 2, 2026 | disbot is left as it is. If Fran later wants it to answer in a server, he tests !question there first, and the one-line Message Content fix goes in its own disbot pull request. | Keeps the two programs separate. |
 | Dec 2, 2026 | Claude Code's Discord channel plugin is skipped. | Not needed for the server. |
