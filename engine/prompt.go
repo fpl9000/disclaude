@@ -78,6 +78,10 @@ func RenderUserTurn(req Request) string {
 		// is no ambient mode.
 		b.WriteString("Nobody named you, but you have been taking part in this conversation, so these messages may be meant for you or may carry on your exchange. Answer if they do; if people have turned to talking among themselves, stay silent. The latest messages are:\n")
 	}
+	if req.Late {
+		// A missed message offered by catch-up (see Engine.CatchUp).
+		b.WriteString("(One of these was sent while you were offline, so your reply is late. Say briefly that you were away, and check the transcript for whether the question still matters or someone already answered it; if nothing is left to say, stay silent.)\n")
+	}
 	for _, t := range req.Triggers {
 		fmt.Fprintf(&b, "- [%s #%s]: %s\n", cleanName(t.AuthorName), SpeakerTag(t.AuthorID), escapeContent(truncateRunes(t.Content, 300)))
 	}

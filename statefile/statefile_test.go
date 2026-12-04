@@ -3,8 +3,10 @@ package statefile
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fpl9000/disclaude/engine"
 )
@@ -13,7 +15,7 @@ import (
 func TestLoadMissing(t *testing.T) {
 	s := Store{Path: filepath.Join(t.TempDir(), "state.json")}
 	st, err := s.Load()
-	if err != nil || st != (engine.State{}) {
+	if err != nil || !reflect.DeepEqual(st, engine.State{}) {
 		t.Fatalf("Load of missing file = %+v, %v; want zero state, nil", st, err)
 	}
 }
@@ -22,7 +24,11 @@ func TestLoadMissing(t *testing.T) {
 func TestSaveLoadRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "state.json")
 	s := Store{Path: path}
-	want := engine.State{Budget: engine.BudgetState{Day: "2026-12-02", Replies: 7, USD: 0.42}, Paused: true}
+	want := engine.State{
+		Budget:    engine.BudgetState{Day: "2026-12-02", Replies: 7, USD: 0.42},
+		Paused:    true,
+		Addresses: map[string]engine.AddressMark{"ch:general": {ID: "m9", Time: time.Date(2026, 12, 2, 14, 30, 0, 0, time.UTC)}},
+	}
 	if err := s.Save(want); err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +37,7 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	want.Version = engine.StateVersion
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("round trip: got %+v, want %+v", got, want)
 	}
 	// No temporary files are left behind.
