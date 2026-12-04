@@ -46,6 +46,8 @@ type Config struct {
 	MaxPieces     int
 
 	// ConvRepliesPerMinute caps Claude's replies in any one conversation.
+	// The default of 3 suits a small, quiet server, and the slower pace
+	// also limits how fast a lively discussion can spend the daily budget.
 	ConvRepliesPerMinute int
 
 	// UserAddressesPerWindow caps how many direct addresses and name mentions
@@ -72,6 +74,24 @@ type Config struct {
 	// bounds the cost of a discussion that has moved on without Claude. Zero
 	// means no limit.
 	FollowOnMaxSilent int
+
+	// FollowOnMaxReplies ends a follow-on window after this many replies
+	// that nobody asked for directly: replies to follow-on turns, including
+	// turns where someone used Claude's name without @mentioning it. The
+	// count starts again when someone addresses Claude directly (a DM, an
+	// @mention or a reply to Claude), which also reopens the window. This
+	// bounds how much Claude can say, and spend, in a discussion it was
+	// drawn into once. Zero means no limit.
+	FollowOnMaxReplies int
+
+	// FollowOnReserve is the share of DailyMaxUSD that follow-on turns may
+	// not spend, kept for messages where someone addresses Claude (directly
+	// or by name). With the defaults, follow-on turns stop once $0.70 of the
+	// day's $1.00 is spent, so a long discussion cannot leave everyone else
+	// unanswered until midnight. A follow-on turn's Brain is also given only
+	// the budget above the reserve. Zero turns the reserve off; it has no
+	// effect when there is no spending cap.
+	FollowOnReserve float64
 
 	// Daily caps across all conversations.
 	DailyMaxReplies int
@@ -101,11 +121,13 @@ func DefaultConfig() Config {
 		MaxEntryChars:          2000,
 		MaxPieceChars:          DiscordMaxMessageChars,
 		MaxPieces:              4,
-		ConvRepliesPerMinute:   6,
+		ConvRepliesPerMinute:   3,
 		UserAddressesPerWindow: 10,
 		UserWindow:             10 * time.Minute,
 		FollowOnWindow:         15 * time.Minute,
 		FollowOnMaxSilent:      3,
+		FollowOnMaxReplies:     4,
+		FollowOnReserve:        0.30,
 		DailyMaxReplies:        300,
 		DailyMaxUSD:            1.00,
 	}
@@ -150,8 +172,9 @@ type conversation struct {
 
 	// Follow-on state (see Config.FollowOnWindow). engagedUntil is zero when
 	// Claude is not following the conversation.
-	engagedUntil   time.Time
-	followOnSilent int // follow-on turns in a row in which Claude stayed silent
+	engagedUntil    time.Time
+	followOnSilent  int // follow-on turns in a row in which Claude stayed silent
+	followOnReplies int // replies since someone last addressed Claude directly
 }
 
 // snapshot is the input to one generation, captured under the lock.
@@ -459,7 +482,7 @@ func (e *Engine) startTurnLocked(c *conversation) (snapshot, bool) {
 	reason := ""
 	if e.paused {
 		reason = "paused"
-	} else if out, why := e.daily.Exhausted(now); out {
+	} else if out, why := e.budgetBlockedLocked(followOnOnly(c.triggers), now); out {
 		reason = why
 	} else if !e.convLimiter.Allow(string(c.key), now) {
 		reason = "per-conversation limit"
@@ -485,8 +508,8 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		Transcript:   c.history.Render(e.cfg.SelfName),
 		Quoted:       RenderEntries(c.history.Quoted(MaxQuotedMessages), e.cfg.SelfName),
 		SelfName:     e.cfg.SelfName,
-		BudgetUSD:    e.daily.RemainingUSD(e.clock.Now()),
 	}
+	req.BudgetUSD = e.turnBudgetLocked(followOnOnly(c.triggers), e.clock.Now())
 	for _, p := range c.triggers {
 		req.Triggers = append(req.Triggers, p.msg)
 		if p.direct {
@@ -544,7 +567,11 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 			// The Brain stopped its tool loop because the next API call
 			// would have gone over the remaining budget.
 			e.stats.Limited++
-			e.logf("daily spending limit reached during a turn in %s", c.key)
+			if isFollowOnOnly(snap.req) && e.reserveUSD() > 0 {
+				e.logf("follow-on budget (above the reserve) used up during a turn in %s", c.key)
+			} else {
+				e.logf("daily spending limit reached during a turn in %s", c.key)
+			}
 			e.finishLocked(c, snap.n)
 			e.mu.Unlock()
 			return
@@ -567,7 +594,9 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		// as it is: it has already been paid for, and sending it costs
 		// nothing more.
 		if c.stale && attempt == 0 {
-			if out, why := e.daily.Exhausted(now); out {
+			// The check uses the turn's current kind: if someone addressed
+			// Claude meanwhile, the regenerated turn may use the reserve.
+			if out, why := e.budgetBlockedLocked(followOnOnly(c.triggers), now); out {
 				e.logf("%s: not regenerating in %s; posting the first draft", why, c.key)
 				c.stale = false
 			} else {
@@ -588,6 +617,7 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 				if e.cfg.FollowOnMaxSilent > 0 && c.followOnSilent >= e.cfg.FollowOnMaxSilent {
 					c.engagedUntil = time.Time{}
 					c.followOnSilent = 0
+					c.followOnReplies = 0
 					e.logf("stopped following %s after %d silent turns", c.key, e.cfg.FollowOnMaxSilent)
 				}
 			}
@@ -637,13 +667,7 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 			c.history.Add(ent)
 		}
 		if len(sentIDs) > 0 {
-			if e.cfg.FollowOnWindow > 0 && (snap.req.Direct || snap.req.FollowOn) {
-				// Claude is now part of the discussion: follow it. A turn
-				// prompted only by name mentions has neither flag set, so
-				// it does not start following.
-				c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
-				c.followOnSilent = 0
-			}
+			e.followAfterReplyLocked(c, snap.req, now)
 			e.convLimiter.Record(string(c.key), now)
 			e.daily.AddReply(now)
 			e.saveStateLocked()
@@ -668,6 +692,98 @@ func (e *Engine) finishLocked(c *conversation, answered int) {
 	if len(c.triggers) > 0 && c.timer == nil {
 		e.armLocked(c)
 	}
+}
+
+// followAfterReplyLocked updates the follow-on state after Claude posted a
+// reply. The caller holds e.mu.
+//
+//   - A reply to a direct address starts (or restarts) following, with a
+//     fresh count of follow-on replies.
+//   - A reply to a follow-on turn keeps following, unless it is the
+//     FollowOnMaxReplies-th such reply since the last direct address; then
+//     Claude stops following until someone addresses it directly again.
+//   - A reply prompted only by name mentions (neither flag set) changes
+//     nothing, so a name alone never starts following.
+func (e *Engine) followAfterReplyLocked(c *conversation, req Request, now time.Time) {
+	if e.cfg.FollowOnWindow <= 0 {
+		return
+	}
+	switch {
+	case req.Direct:
+		c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
+		c.followOnSilent = 0
+		c.followOnReplies = 0
+	case req.FollowOn:
+		c.followOnSilent = 0
+		c.followOnReplies++
+		if e.cfg.FollowOnMaxReplies > 0 && c.followOnReplies >= e.cfg.FollowOnMaxReplies {
+			c.engagedUntil = time.Time{}
+			c.followOnReplies = 0
+			e.logf("stopped following %s after %d follow-on replies", c.key, e.cfg.FollowOnMaxReplies)
+			return
+		}
+		c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
+	}
+}
+
+// reserveUSD returns the part of the daily spending cap that follow-on
+// turns may not use (see Config.FollowOnReserve), or 0 when there is no
+// reserve or no cap.
+func (e *Engine) reserveUSD() float64 {
+	if e.cfg.DailyMaxUSD <= 0 || e.cfg.FollowOnReserve <= 0 {
+		return 0
+	}
+	return e.cfg.DailyMaxUSD * e.cfg.FollowOnReserve
+}
+
+// budgetBlockedLocked reports whether today's budget rules out a turn, and
+// why. Every turn stops at the daily caps; a turn in which nobody addressed
+// Claude also stops at the reserve. The caller holds e.mu.
+func (e *Engine) budgetBlockedLocked(followOnOnly bool, now time.Time) (bool, string) {
+	if out, why := e.daily.Exhausted(now); out {
+		return true, why
+	}
+	// The tolerance keeps floating-point rounding (1.00 - 0.70 is not
+	// exactly 0.30) from letting a turn through when the reserve is reached
+	// to the cent.
+	const tolerance = 1e-9
+	if r := e.reserveUSD(); followOnOnly && r > 0 && e.daily.RemainingUSD(now) <= r+tolerance {
+		return true, "budget reserve for direct questions"
+	}
+	return false, ""
+}
+
+// turnBudgetLocked returns Request.BudgetUSD for a turn: what is left of
+// today's spending cap, less the reserve when nobody addressed Claude in
+// the turn. The caller holds e.mu.
+func (e *Engine) turnBudgetLocked(followOnOnly bool, now time.Time) float64 {
+	left := e.daily.RemainingUSD(now)
+	if followOnOnly {
+		left -= e.reserveUSD()
+		if left < 0 {
+			left = 0
+		}
+	}
+	return left
+}
+
+// followOnOnly reports whether a set of pending messages holds only
+// follow-on triggers: nobody addressed Claude directly or by name.
+func followOnOnly(triggers []pending) bool {
+	if len(triggers) == 0 {
+		return false
+	}
+	for _, p := range triggers {
+		if p.direct || p.mentioned {
+			return false
+		}
+	}
+	return true
+}
+
+// isFollowOnOnly is followOnOnly for a Request that has been built.
+func isFollowOnOnly(req Request) bool {
+	return req.FollowOn && !req.Direct && !req.Mentioned
 }
 
 // runCommandLocked executes an owner command and returns the text to post.
@@ -704,6 +820,7 @@ func (e *Engine) runCommandLocked(c *conversation, m Message) string {
 		c.triggers = nil
 		c.engagedUntil = time.Time{}
 		c.followOnSilent = 0
+		c.followOnReplies = 0
 		return "I've forgotten this conversation's history."
 	default:
 		return "Owner commands: status, pause, resume, forget."
