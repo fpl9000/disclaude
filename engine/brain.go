@@ -50,11 +50,13 @@ type Request struct {
 	// there is no ambient mode.
 	FollowOn bool
 
-	// BudgetUSD is how much of today's spending cap is left when the turn
-	// starts. The Brain must not spend more than this in the turn (see
-	// Brain). Zero means there is no spending cap; when there is a cap, a
-	// turn only starts while some of it is left, so BudgetUSD is then
-	// greater than zero.
+	// BudgetUSD is how much of today's spending cap the turn may use: what
+	// is left when the turn starts, less the reserve for direct questions
+	// when nobody addressed Claude in the turn (see Config.FollowOnReserve).
+	// The Brain must not spend more than this in the turn (see Brain). Zero
+	// means there is no spending cap; when there is a cap, a turn only
+	// starts while some of its share is left, so BudgetUSD is then greater
+	// than zero.
 	BudgetUSD float64
 }
 
