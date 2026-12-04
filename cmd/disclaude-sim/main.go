@@ -14,8 +14,9 @@
 //	sam: Claude, what's a good name for a cat?
 //	alex: @claude and for a dog?
 //
-// "@claude" addresses the bot directly and starts follow-on mode. The word
-// "Claude" alone is a softer mention: the bot is told it was named and may
+// "@claude" addresses the bot directly and starts follow-on mode, and so
+// does opening a message with "Claude," or "Claude:" (optionally after "hey"
+// or "hi"). The word "Claude" anywhere else is a softer mention: the bot is told it was named and may
 // stay silent, and answering it does not start follow-on mode. The person
 // named "fran"
 // is the owner and may use "!disclaude status|pause|resume|forget". Type

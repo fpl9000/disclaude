@@ -115,7 +115,7 @@ func TestFollowOnReserveKeepsBudgetForDirectQuestions(t *testing.T) {
 
 	// ...but a name mention may use the reserve, with all of it as budget.
 	h.clock.Advance(time.Minute)
-	if n := say(h, msg("m1", "pat", "Claude, one last question", false)); n != 3 {
+	if n := say(h, msg("m1", "pat", "one last question for you, Claude", false)); n != 3 {
 		t.Fatalf("name mention not answered from the reserve (%d brain calls)", n)
 	}
 	if b := h.calls()[2].BudgetUSD; math.Abs(b-0.30) > 1e-9 {

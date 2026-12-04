@@ -37,7 +37,7 @@ func TestNameMentionIsSoft(t *testing.T) {
 // following: a later message that does not name Claude is not offered.
 func TestNameMentionDoesNotStartFollowing(t *testing.T) {
 	h := newHarness(t, reply("Ha, it is handy."), nil)
-	h.eng.HandleMessage(msg("n1", "sam", "Claude, you'd like Claude Code", false))
+	h.eng.HandleMessage(msg("n1", "sam", "you'd like Claude Code, Claude", false))
 	h.clock.Advance(4 * time.Second)
 	if n := len(h.chat.Sent()); n != 1 {
 		t.Fatalf("answer to the name mention not posted (sent %d)", n)
@@ -88,5 +88,50 @@ func TestNameMentionUsesPerUserLimit(t *testing.T) {
 	}
 	if n := len(h.calls()); n != 2 {
 		t.Fatalf("want 2 brain calls under a limit of 2, got %d", n)
+	}
+}
+
+// Calling Claude by name at the start of a message, as one would a person
+// in a group chat, is a direct address: the turn is direct, shows typing,
+// and Claude's answer starts following the discussion.
+func TestOpeningWithNameIsDirect(t *testing.T) {
+	h := newHarness(t, reply("A quiz, maybe?"), nil)
+	h.eng.HandleMessage(msg("o1", "sam", "Hey Claude, what should we play tonight?", false))
+	h.clock.Advance(4 * time.Second)
+	calls := h.calls()
+	if len(calls) != 1 || !calls[0].Direct || calls[0].Mentioned {
+		t.Fatalf("opening with the name: calls=%d, want one direct (not mention) turn", len(calls))
+	}
+	if n := h.chat.TypingCount("general"); n != 1 {
+		t.Fatalf("typing shown %d times, want 1", n)
+	}
+
+	// Claude is now following: a message that does not name it is offered.
+	h.clock.Advance(time.Minute)
+	h.eng.HandleMessage(msg("o2", "alex", "something shorter would be good", false))
+	h.clock.Advance(4 * time.Second)
+	if calls := h.calls(); len(calls) != 2 || !calls[1].FollowOn {
+		t.Fatalf("follow-on after an opening-name address not offered (%d calls)", len(calls))
+	}
+}
+
+// Opening with the name restarts the follow-on reply count, like an
+// @mention: after the cap ends following, "Claude, ..." brings Claude back.
+func TestOpeningWithNameResetsFollowOnCap(t *testing.T) {
+	h := newHarness(t, reply("ok"), func(c *Config) { c.FollowOnMaxReplies = 1 })
+	startDiscussion(t, h)
+	h.clock.Advance(time.Minute)
+	say(h, msg("f1", "alex", "and then?", false)) // follow-on reply 1: cap reached
+	h.clock.Advance(time.Minute)
+	if n := say(h, msg("f2", "alex", "hello?", false)); n != 2 {
+		t.Fatalf("still following after the cap (%d brain calls)", n)
+	}
+	h.clock.Advance(time.Minute)
+	if n := say(h, msg("o1", "alex", "Claude: still there?", false)); n != 3 {
+		t.Fatalf("opening-name address not answered (%d brain calls)", n)
+	}
+	h.clock.Advance(time.Minute)
+	if n := say(h, msg("f3", "alex", "great", false)); n != 4 {
+		t.Fatalf("not following again after an opening-name address (%d brain calls)", n)
 	}
 }
