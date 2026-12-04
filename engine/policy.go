@@ -21,13 +21,15 @@ const (
 	RecordOnly
 
 	// Direct: the message unmistakably addresses Claude (a DM, an @mention,
-	// or a reply to one of Claude's messages). Answered, subject to rate
-	// limits, and a reply to it starts follow-on mode.
+	// a reply to one of Claude's messages, or a message that opens by
+	// calling Claude by name, such as "Claude, ..." or "Hey Claude, ...").
+	// Answered, subject to rate limits, and a reply to it starts follow-on
+	// mode.
 	Direct
 
 	// NameMention: the message uses Claude's name as a word but does not
-	// otherwise address it ("hey Claude, ..." but also "I tried Claude Code
-	// yesterday"). It is offered to Claude, which is told it was mentioned,
+	// otherwise address it ("what do you think, Claude?" but also "I tried
+	// Claude Code yesterday"). It is offered to Claude, which is told it was mentioned,
 	// not necessarily asked, and may stay silent. A reply to it does not
 	// start follow-on mode, so talk about Claude does not pull Claude into a
 	// discussion.
@@ -64,7 +66,10 @@ type Policy struct {
 	BotUserID string
 
 	// BotName is the name people use to address Claude in text (e.g.
-	// "Claude"). Using it as a whole word is a NameMention, a soft address.
+	// "Claude"). Opening a message by calling Claude by name ("Claude, ...",
+	// "Claude: ...", "Hey Claude, ...", "Hi Claude, ...") is a Direct
+	// address; using the name as a whole word anywhere else is a
+	// NameMention, a soft address.
 	BotName string
 
 	// OwnerID is the user ID of the person who runs the bot. Only this user
@@ -90,8 +95,11 @@ type Policy struct {
 	// CommandPrefix starts an owner command, e.g. "!disclaude".
 	CommandPrefix string
 
-	// nameRE caches the compiled whole-word matcher for BotName.
+	// nameRE and openingRE cache the compiled matchers for BotName (see
+	// NamesBot and OpensWithBotName); nameRESrc is the BotName they were
+	// compiled for.
 	nameRE    *regexp.Regexp
+	openingRE *regexp.Regexp
 	nameRESrc string
 }
 
@@ -139,6 +147,11 @@ func (p *Policy) Classify(m Message) Decision {
 	if m.IsDM || m.MentionsBot || repliesToBot {
 		return Direct
 	}
+	// Calling Claude by name at the start of a message is how people talk
+	// to a person in a group chat, so it counts as a direct address too.
+	if p.OpensWithBotName(m.Content) {
+		return Direct
+	}
 	// The name alone is a soft address: people also say "Claude" when
 	// talking about Claude rather than to it.
 	if p.NamesBot(m.Content) {
@@ -165,14 +178,45 @@ func (p *Policy) isCommand(text string) bool {
 // "hey Claude, ..." and "what do you think, claude?" match, "Claudette" does
 // not.
 func (p *Policy) NamesBot(text string) bool {
+	if !p.compileNameMatchers() {
+		return false
+	}
+	return p.nameRE.MatchString(text)
+}
+
+// OpensWithBotName reports whether text opens by calling Claude by name, the
+// way one addresses a person in a group chat: BotName at the very start,
+// optionally after "hey" or "hi", followed by a comma or a colon. Case and
+// leading spaces are ignored. "Claude, what do you think?", "claude: ping"
+// and "Hey Claude, quick question" match; "Claude Code is great",
+// "Claude is down" and "what do you think, Claude?" do not.
+//
+// The comma or colon is what separates calling Claude from talking about it:
+// a sentence about Claude usually continues straight on from the name. The
+// one common misfire, a message opening with a list ("Claude, Gemini and
+// GPT all got this wrong"), costs a reply and a short follow-on window,
+// which the follow-on limits bound.
+func (p *Policy) OpensWithBotName(text string) bool {
+	if !p.compileNameMatchers() {
+		return false
+	}
+	return p.openingRE.MatchString(text)
+}
+
+// compileNameMatchers compiles the BotName matchers if BotName is set and
+// they are missing or were built for a different name. It reports whether
+// matchers are available.
+func (p *Policy) compileNameMatchers() bool {
 	if p.BotName == "" {
 		return false
 	}
-	if p.nameRE == nil || p.nameRESrc != p.BotName {
-		p.nameRE = regexp.MustCompile(`(?i)(^|[^\pL\pN_])` + regexp.QuoteMeta(p.BotName) + `($|[^\pL\pN_])`)
+	if p.nameRE == nil || p.openingRE == nil || p.nameRESrc != p.BotName {
+		name := regexp.QuoteMeta(p.BotName)
+		p.nameRE = regexp.MustCompile(`(?i)(^|[^\pL\pN_])` + name + `($|[^\pL\pN_])`)
+		p.openingRE = regexp.MustCompile(`(?i)^\s*(?:(?:hey|hi)\s+)?` + name + `\s*[,:]`)
 		p.nameRESrc = p.BotName
 	}
-	return p.nameRE.MatchString(text)
+	return true
 }
 
 // CommandArgs returns the words after the command prefix, e.g. ["status"]
