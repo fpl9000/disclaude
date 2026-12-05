@@ -63,3 +63,33 @@ func TestDailyBudgetTimeZone(t *testing.T) {
 		t.Fatal("1 AM New York time should be a new day")
 	}
 }
+
+// Refund gives back one recorded event; Sweep drops expired keys.
+func TestWindowLimiterRefundAndSweep(t *testing.T) {
+	l := NewWindowLimiter(2, time.Minute)
+	t1, t2 := t0, t0.Add(time.Second)
+	l.Take("sam", t1)
+	l.Take("sam", t2)
+	if l.Allow("sam", t2) {
+		t.Fatal("limit not reached")
+	}
+	l.Refund("sam", t1.Add(time.Hour)) // no such event: nothing happens
+	if l.Allow("sam", t2) {
+		t.Fatal("refund of an unknown event freed a slot")
+	}
+	l.Refund("sam", t1)
+	if !l.Allow("sam", t2) {
+		t.Fatal("refund did not free a slot")
+	}
+	l.Refund("sam", t2)
+	if l.Len() != 0 {
+		t.Fatalf("empty key kept after refunds (%d keys)", l.Len())
+	}
+
+	l.Take("alex", t1)
+	l.Take("sam", t1.Add(50*time.Second))
+	l.Sweep(t1.Add(70 * time.Second))
+	if l.Len() != 1 || l.Allow("sam", t1.Add(70*time.Second)) == false {
+		t.Fatalf("Sweep kept %d keys, want only sam's", l.Len())
+	}
+}
