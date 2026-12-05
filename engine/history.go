@@ -179,6 +179,21 @@ func RenderEntries(entries []Entry, selfName string) string {
 	return strings.Join(lines, "\n")
 }
 
+// selfSpokeAfter reports whether Claude has a line after the entry with the
+// given ID. It is false when the entry is not in the transcript.
+func (h *History) selfSpokeAfter(id string) bool {
+	found := false
+	for _, e := range h.entries {
+		if found && e.IsSelf {
+			return true
+		}
+		if e.ID == id {
+			found = true
+		}
+	}
+	return false
+}
+
 // Clear forgets the whole conversation.
 func (h *History) Clear() { h.entries = nil }
 

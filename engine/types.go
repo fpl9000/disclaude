@@ -1,6 +1,9 @@
 package engine
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // ConvKey identifies one conversation: a guild text channel, a thread, or a
 // DM channel. Each conversation has its own transcript and its own turn state.
@@ -73,8 +76,60 @@ type Message struct {
 	// field is ignored: only one level of reply is followed.
 	ReplyTo *Message
 
-	// Time is when the message was posted.
+	// Attachments are the files attached to the message. Claude does not
+	// see their contents; each is mentioned in the transcript by name (see
+	// Message.Text), so that an image-only message is not an empty line.
+	Attachments []Attachment
+
+	// Time is when the message was posted. For an edit, the adapter passes
+	// the original posting time, not the time of the edit.
 	Time time.Time
+}
+
+// Attachment is one file attached to a message.
+type Attachment struct {
+	Filename    string // as uploaded, for example "cat.jpg"
+	ContentType string // MIME type reported by Discord, for example "image/jpeg"; may be empty
+}
+
+// MaxAttachmentNameChars caps how much of an attachment's file name is shown.
+const MaxAttachmentNameChars = 80
+
+// Text returns the message as Claude reads it: the content, followed by a
+// note for each attachment, such as "(sent an image: cat.jpg)". The note
+// starts with "(", so even on a line of its own it cannot pass for a
+// speaker's line, and file names are cleaned of line breaks and brackets.
+func (m Message) Text() string {
+	parts := make([]string, 0, 1+len(m.Attachments))
+	if strings.TrimSpace(m.Content) != "" {
+		parts = append(parts, m.Content)
+	}
+	for _, a := range m.Attachments {
+		kind := "a file"
+		if strings.HasPrefix(strings.ToLower(a.ContentType), "image/") {
+			kind = "an image"
+		}
+		parts = append(parts, "(sent "+kind+": "+cleanFileName(a.Filename)+")")
+	}
+	return strings.Join(parts, " ")
+}
+
+// cleanFileName makes an attachment's file name safe to show inside a
+// message: line breaks, tabs and the brackets that delimit transcript
+// labels become spaces, runs of spaces collapse, and the length is capped.
+func cleanFileName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		switch r {
+		case '[', ']', '(', ')', '\n', '\r', '\t':
+			return ' '
+		}
+		return r
+	}, name)
+	name = truncateRunes(strings.Join(strings.Fields(name), " "), MaxAttachmentNameChars)
+	if name == "" {
+		return "unnamed"
+	}
+	return name
 }
 
 // Key returns the conversation this message belongs to.

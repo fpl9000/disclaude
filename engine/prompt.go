@@ -83,7 +83,7 @@ func RenderUserTurn(req Request) string {
 		b.WriteString("(One of these was sent while you were offline, so your reply is late. Say briefly that you were away, and check the transcript for whether the question still matters or someone already answered it; if nothing is left to say, stay silent.)\n")
 	}
 	for _, t := range req.Triggers {
-		fmt.Fprintf(&b, "- [%s #%s]: %s\n", cleanName(t.AuthorName), SpeakerTag(t.AuthorID), escapeContent(truncateRunes(t.Content, 300)))
+		fmt.Fprintf(&b, "- [%s #%s]: %s\n", cleanName(t.AuthorName), SpeakerTag(t.AuthorID), escapeContent(truncateRunes(t.Text(), 300)))
 	}
 	fmt.Fprintf(&b, "\nWrite your next message to the channel as %s, or %s to say nothing.", cleanName(req.SelfName), SilentToken)
 	return b.String()
