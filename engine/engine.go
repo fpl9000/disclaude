@@ -101,6 +101,22 @@ type Config struct {
 	// missed messages are then only recorded.
 	CatchUpMaxAge time.Duration
 
+	// EditAddressMaxAge is how old a message may be when an edit turns it
+	// into a direct address (for example by adding an @mention) and still
+	// start a turn (see Engine.HandleEdit). Zero means edits never start
+	// turns; they only change the transcript.
+	EditAddressMaxAge time.Duration
+
+	// MaxImagesPerTurn is how many pictures Claude may be shown in one turn
+	// (see Request.Images). Zero turns image viewing off: attachments are
+	// then only named in the text.
+	MaxImagesPerTurn int
+
+	// ImageLookback is how long before a turn's first trigger a picture may
+	// have been posted and still be shown to Claude with it, so that a
+	// question asked just after posting a picture can be answered.
+	ImageLookback time.Duration
+
 	// Daily caps across all conversations.
 	DailyMaxReplies int
 	DailyMaxUSD     float64
@@ -137,6 +153,9 @@ func DefaultConfig() Config {
 		FollowOnMaxReplies:     4,
 		FollowOnReserve:        0.30,
 		CatchUpMaxAge:          6 * time.Hour,
+		EditAddressMaxAge:      time.Hour,
+		MaxImagesPerTurn:       3,
+		ImageLookback:          5 * time.Minute,
 		DailyMaxReplies:        300,
 		DailyMaxUSD:            1.00,
 	}
@@ -144,14 +163,15 @@ func DefaultConfig() Config {
 
 // Stats are simple counters for the owner's status command and for tests.
 type Stats struct {
-	Seen        int // messages classified as anything but Ignore
-	Turns       int // Brain calls (including regenerations)
-	Replies     int // turns that posted something
-	Silent      int // turns where Claude chose to say nothing
-	Regenerated int // turns redone because the conversation moved on
-	Limited     int // addresses or turns withheld by a rate limit or budget
-	Errors      int // Brain or Chat failures
-	CaughtUp    int // missed direct addresses offered to Claude by CatchUp
+	Seen          int // messages classified as anything but Ignore
+	Turns         int // Brain calls (including regenerations)
+	Replies       int // turns that posted something
+	Silent        int // turns where Claude chose to say nothing
+	Regenerated   int // turns redone because the conversation moved on
+	Limited       int // addresses or turns withheld by a rate limit or budget
+	Errors        int // Brain or Chat failures
+	CaughtUp      int // missed direct addresses offered to Claude by CatchUp
+	EditAddresses int // edits that turned a message into a direct address and started a turn
 }
 
 // pending is one message waiting for Claude's response.
@@ -585,14 +605,15 @@ func (e *Engine) markHandledLocked(c *conversation, ts []pending) {
 // entryFor turns an incoming message into a transcript entry.
 func (e *Engine) entryFor(m Message) Entry {
 	return Entry{
-		ID:         m.ID,
-		AuthorID:   m.AuthorID,
-		AuthorName: m.AuthorName,
-		IsSelf:     m.AuthorID == e.cfg.Policy.BotUserID,
-		Content:    m.Content,
-		Time:       m.Time,
-		ReplyToID:  replyToID(m),
-		ReplyTo:    e.replyEntry(m),
+		ID:          m.ID,
+		AuthorID:    m.AuthorID,
+		AuthorName:  m.AuthorName,
+		IsSelf:      m.AuthorID == e.cfg.Policy.BotUserID,
+		Content:     m.Text(),
+		Time:        m.Time,
+		Attachments: m.Attachments,
+		ReplyToID:   replyToID(m),
+		ReplyTo:     e.replyEntry(m),
 	}
 }
 
@@ -602,13 +623,93 @@ func (e *Engine) engagedLocked(c *conversation, now time.Time) bool {
 	return e.cfg.FollowOnWindow > 0 && !c.engagedUntil.IsZero() && !now.After(c.engagedUntil)
 }
 
-// HandleEdit applies an edited message's new text to the transcript.
+// HandleEdit applies an edited message's new text to the transcript. The
+// adapter passes the whole message as it now stands, with its original
+// posting time.
+//
+// Discord does not promise that an edit event carries the message's
+// content, so an edit with no text and no attachments is ignored rather
+// than allowed to blank the transcript line.
+//
+// An edit that turns a message into a direct address, typically by adding
+// an @mention someone forgot, starts a turn as if the message had just been
+// sent, provided that:
+//
+//   - the message is at most Config.EditAddressMaxAge old and is still in
+//     the transcript;
+//   - it was not already dealt with as a direct address (it is not waiting
+//     for a turn, and it is not at or before the conversation's address
+//     mark), so fixing a typo in a question Claude answered does not bring
+//     a second answer;
+//   - Claude has not posted anything since it, so an edit to a message the
+//     conversation has moved past is left alone;
+//   - its author's per-user limit allows it.
+//
+// A message already waiting for a turn just has its text updated, and is
+// promoted to a direct address if the edit made it one.
 func (e *Engine) HandleEdit(m Message) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if c := e.convs[m.Key()]; c != nil {
-		c.history.Edit(m.ID, m.Content)
+	c := e.convs[m.Key()]
+	if c == nil {
+		return
 	}
+	text := m.Text()
+	if text == "" {
+		return
+	}
+	if !c.history.Edit(m.ID, text) {
+		return
+	}
+	if m.AuthorID == e.cfg.Policy.BotUserID || e.cfg.Policy.Classify(m) != Direct {
+		e.refreshTriggerLocked(c, m, false)
+		return
+	}
+	if e.refreshTriggerLocked(c, m, true) {
+		return
+	}
+	now := e.clock.Now()
+	switch {
+	case e.cfg.EditAddressMaxAge <= 0, m.Time.IsZero(), now.Sub(m.Time) > e.cfg.EditAddressMaxAge:
+		return
+	case !e.addresses[c.key].newerThan(m.ID, m.Time):
+		return
+	case c.history.selfSpokeAfter(m.ID):
+		return
+	}
+	if !e.userLimiter.Take(m.AuthorID, now) {
+		e.stats.Limited++
+		e.logf("per-user limit: not answering an edited message in %s", c.key)
+		return
+	}
+	if c.inFlight {
+		c.stale = true
+	}
+	e.stats.EditAddresses++
+	c.triggers = append(c.triggers, pending{msg: m, direct: true})
+	e.armLocked(c)
+}
+
+// refreshTriggerLocked updates a message that is waiting for a turn with
+// its edited version, promoting it to a direct address when direct is true.
+// It reports whether the message was waiting. The caller holds e.mu.
+func (e *Engine) refreshTriggerLocked(c *conversation, m Message, direct bool) bool {
+	for i := range c.triggers {
+		if c.triggers[i].msg.ID != m.ID {
+			continue
+		}
+		c.triggers[i].msg = m
+		if direct {
+			// Addressed now, so no longer just a mention or a follow-on.
+			c.triggers[i].direct = true
+			c.triggers[i].mentioned, c.triggers[i].followOn = false, false
+		}
+		if c.inFlight {
+			c.stale = true
+		}
+		return true
+	}
+	return false
 }
 
 // HandleDelete removes a deleted message from the transcript.
@@ -719,7 +820,67 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 			req.Late = true
 		}
 	}
+	req.Images = e.turnImagesLocked(c)
 	return snapshot{req: req, n: len(c.triggers)}
+}
+
+// turnImagesLocked picks the pictures to show Claude in a turn (see
+// Request.Images): newest first, from the triggers, then from the messages
+// they reply to, then from other people's (not Claude's) messages posted
+// within Config.ImageLookback before the first trigger, up to
+// Config.MaxImagesPerTurn, without repeats; it returns them oldest first.
+// The caller holds e.mu.
+func (e *Engine) turnImagesLocked(c *conversation) []Image {
+	max := e.cfg.MaxImagesPerTurn
+	if max <= 0 || len(c.triggers) == 0 {
+		return nil
+	}
+	var out []Image
+	seen := make(map[string]bool)
+	add := func(msgID, authorID, authorName string, atts []Attachment) {
+		for i := len(atts) - 1; i >= 0 && len(out) < max; i-- {
+			a := atts[i]
+			if !a.IsImage() || seen[a.URL] {
+				continue
+			}
+			seen[a.URL] = true
+			out = append(out, Image{Attachment: a, MessageID: msgID, AuthorID: authorID, AuthorName: authorName})
+		}
+	}
+	entries := c.history.Entries()
+	byID := make(map[string]Entry, len(entries))
+	for _, en := range entries {
+		if en.ID != "" {
+			byID[en.ID] = en
+		}
+	}
+	for i := len(c.triggers) - 1; i >= 0; i-- {
+		m := c.triggers[i].msg
+		add(m.ID, m.AuthorID, m.AuthorName, m.Attachments)
+	}
+	for i := len(c.triggers) - 1; i >= 0; i-- {
+		m := c.triggers[i].msg
+		if en, ok := byID[m.ID]; ok && en.ReplyTo != nil && !en.ReplyTo.IsSelf {
+			add(en.ReplyTo.ID, en.ReplyTo.AuthorID, en.ReplyTo.AuthorName, en.ReplyTo.Attachments)
+		}
+	}
+	first := c.triggers[0].msg.Time
+	if e.cfg.ImageLookback > 0 && !first.IsZero() {
+		for i := len(entries) - 1; i >= 0 && len(out) < max; i-- {
+			en := entries[i]
+			if en.IsSelf || en.Time.IsZero() || en.Time.After(first) {
+				continue
+			}
+			if first.Sub(en.Time) > e.cfg.ImageLookback {
+				break
+			}
+			add(en.ID, en.AuthorID, en.AuthorName, en.Attachments)
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
 }
 
 // runTurn performs one turn: typing indicator (on direct turns only), Brain
@@ -1056,12 +1217,13 @@ func (e *Engine) replyEntry(m Message) *Entry {
 	}
 	r := m.ReplyTo
 	return &Entry{
-		ID:         r.ID,
-		AuthorID:   r.AuthorID,
-		AuthorName: r.AuthorName,
-		IsSelf:     e.cfg.Policy.BotUserID != "" && r.AuthorID == e.cfg.Policy.BotUserID,
-		Content:    r.Content,
-		Time:       r.Time,
+		ID:          r.ID,
+		AuthorID:    r.AuthorID,
+		AuthorName:  r.AuthorName,
+		IsSelf:      e.cfg.Policy.BotUserID != "" && r.AuthorID == e.cfg.Policy.BotUserID,
+		Content:     r.Text(),
+		Time:        r.Time,
+		Attachments: r.Attachments,
 	}
 }
 
