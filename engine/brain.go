@@ -110,6 +110,22 @@ type Reply struct {
 // as withheld by limits rather than as an error.
 var ErrBudgetExhausted = errors.New("daily spending limit reached")
 
+// ErrRefused is returned by a Brain (possibly wrapped) when the turn ended
+// with stop reason "refusal": Claude, or a safety check on Anthropic's side,
+// declined to answer, and the server-side fallback model (if one was tried)
+// declined too. The Brain discards any partial answer and still reports the
+// turn's cost. The engine posts Config.RefusalNotice if someone addressed
+// Claude directly, and otherwise nothing.
+var ErrRefused = errors.New("Claude declined to answer")
+
+// MaxOutputTokens is the max_tokens the production Brain sets on each API
+// call. Thinking counts toward it as well as the reply, so it leaves room
+// for medium-effort thinking plus the longest reply the engine will post
+// (Config.MaxPieces pieces of 2,000 characters, about 2,000 tokens). At
+// Sonnet 5.5's $10 per million output tokens a call can spend at most
+// about 8 cents on output.
+const MaxOutputTokens = 8000
+
 // DefaultModel and DefaultEffort are what the production Brain will use,
 // as decided on 2026-12-02: Claude Sonnet 5.5 at medium effort (Sonnet 5.5's
 // own default is high). At Sonnet 5.5's prices ($2 per million input tokens,
@@ -160,6 +176,60 @@ const (
 // The web search tool runs on Anthropic's servers within a single API call.
 // A long search can end a response with stop reason "pause_turn", which the
 // Brain continues with another call.
+//
+// Time limit. The engine gives each Respond call a context that is cancelled
+// after Config.TurnTimeout (context.Cause is then ErrTurnTimeout). The Brain
+// passes that context to every API request, so a cancelled turn stops at
+// once, and returns with the cost of the calls made so far. A Brain that does
+// not return shortly after cancellation is abandoned by the engine.
+//
+// Stop reasons. The Brain handles each stop_reason the API can return for
+// this request shape:
+//
+//   - "end_turn": the answer is complete. BuildReply turns the response's
+//     content blocks into the Reply.
+//   - "tool_use": Claude called the remember tool. The Brain applies the
+//     call, sends the tool_result and makes the next call. If Claude also
+//     called web search in the same group of calls, the API holds the search
+//     back until the tool_result arrives, and runs it in that next call.
+//   - "pause_turn": a long web search was paused. The Brain sends the paused
+//     assistant message back unchanged (no extra user message) and makes the
+//     next call.
+//   - "max_tokens": the output limit (MaxOutputTokens) was reached. If the
+//     response holds answer text, the Brain posts it with " …" appended, so
+//     readers can see it was cut short; if thinking used the whole allowance
+//     and there is no text, the Brain returns an error, and the engine
+//     handles it like any other failure.
+//   - "refusal": Claude declined, or a safety check fired, possibly after
+//     some text was produced. The Brain sends every request with
+//     "fallbacks": "default" (beta header server-side-fallback-2026-07-01),
+//     so a "cyber" or "frontier_llm" decline is re-run on Claude Sonnet 5
+//     within the same call and only a decline by the whole chain comes back.
+//     Then the Brain discards any partial text and returns ErrRefused with
+//     the cost. It branches on stop_reason only, never on stop_details,
+//     which is informational and may be null.
+//
+// Each call after the first counts toward a cap on rounds per turn (see the
+// cost contract below).
+//
+// Server tool errors. A failed web search does not fail the API call: the
+// response is an HTTP 200 whose web_search_tool_result block holds a
+// web_search_tool_result_error object with an error_code
+// ("too_many_requests", "invalid_tool_input", "max_uses_exceeded",
+// "query_too_long", "request_too_large" or "unavailable") instead of a list
+// of results. Claude sees the error and carries on, usually answering
+// without the search, so the Brain treats it as part of an ordinary turn: it
+// logs the error code (never the query) and does not retry. A search that
+// matches nothing returns an empty list, which is not an error.
+//
+// Turning the response into a Reply. An answer that used web search arrives
+// as several text blocks, some carrying citations, often after a sentence
+// written before the search ("Let me check."). The Brain converts the turn's
+// content blocks into Blocks and calls BuildReply, which keeps the text
+// written after Claude's last tool call, applies ParseModelOutput, and adds
+// a short line linking the cited sources. Anthropic's terms ask that
+// citations to the original sources be shown when search results are shown
+// to people, so the sources line is not optional.
 //
 // Cost contract. One turn can therefore make several API calls: one per
 // remember round trip and per paused search. The engine checks the daily

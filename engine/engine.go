@@ -117,6 +117,31 @@ type Config struct {
 	// question asked just after posting a picture can be answered.
 	ImageLookback time.Duration
 
+	// TurnTimeout bounds how long one Brain call may take, every API call
+	// and tool round inside it included. When it passes, the engine cancels
+	// the call's context; a Brain that does not return within a short grace
+	// period after that is abandoned, so a hung request can never hold a
+	// conversation's one in-flight turn open (which would leave Claude deaf
+	// in that conversation until a restart). A regenerated turn gets a fresh
+	// allowance. Zero means no limit.
+	TurnTimeout time.Duration
+
+	// SendTimeout bounds each Chat.Send call. Zero means no limit.
+	SendTimeout time.Duration
+
+	// ErrorNotice is posted, as a Discord reply, when a turn in which
+	// someone addressed Claude directly fails (an API error or TurnTimeout),
+	// so the person who asked is not left waiting for an answer that will
+	// never come. It is a fixed text, so it costs nothing. Failed follow-on
+	// and name-mention turns stay silent, as Claude might well have stayed
+	// silent anyway. Empty means failures are always silent.
+	ErrorNotice string
+
+	// RefusalNotice is posted, as a Discord reply, when Claude declined to
+	// answer a direct address (the Brain returned ErrRefused). Empty means
+	// a refusal is silent, like a failure.
+	RefusalNotice string
+
 	// Daily caps across all conversations.
 	DailyMaxReplies int
 	DailyMaxUSD     float64
@@ -156,6 +181,10 @@ func DefaultConfig() Config {
 		EditAddressMaxAge:      time.Hour,
 		MaxImagesPerTurn:       3,
 		ImageLookback:          5 * time.Minute,
+		TurnTimeout:            2 * time.Minute,
+		SendTimeout:            30 * time.Second,
+		ErrorNotice:            "Sorry, I couldn't answer that just now. Please try again in a few minutes.",
+		RefusalNotice:          "Sorry, I can't help with that one.",
 		DailyMaxReplies:        300,
 		DailyMaxUSD:            1.00,
 	}
@@ -172,6 +201,9 @@ type Stats struct {
 	Errors        int // Brain or Chat failures
 	CaughtUp      int // missed direct addresses offered to Claude by CatchUp
 	EditAddresses int // edits that turned a message into a direct address and started a turn
+	Timeouts      int // Brain calls cut off by TurnTimeout (also counted in Errors)
+	Refusals      int // turns in which Claude declined to answer (ErrRefused)
+	Notices       int // ErrorNotice or RefusalNotice messages posted
 }
 
 // pending is one message waiting for Claude's response.
@@ -373,7 +405,10 @@ func (e *Engine) HandleMessage(m Message) {
 	if d == OwnerCommand {
 		answer := e.runCommandLocked(c, m)
 		e.mu.Unlock()
-		if _, err := e.chat.Send(context.Background(), m.ChannelID, answer, m.ID); err != nil {
+		ctx, cancel := e.deadline(e.cfg.SendTimeout, errSendTimeout)
+		_, err := e.chat.Send(ctx, m.ChannelID, answer, m.ID)
+		cancel()
+		if err != nil {
 			e.logf("command reply failed in %s: %v", c.key, err)
 		}
 		return
@@ -887,7 +922,10 @@ func (e *Engine) turnImagesLocked(c *conversation) []Image {
 // call (regenerating once if the conversation moved on meanwhile), then
 // sending. It is called without e.mu held.
 func (e *Engine) runTurn(c *conversation, snap snapshot) {
-	ctx := context.Background()
+	// ctx lives as long as the turn; the typing indicator is tied to it.
+	// Each Brain call and each send gets its own deadline on top.
+	ctx, cancelTurn := context.WithCancel(context.Background())
+	defer cancelTurn()
 
 	// The typing indicator is shown only when someone addressed Claude
 	// directly, because then an answer is expected and usually comes.
@@ -913,7 +951,7 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		// A regenerated turn may have become direct (someone addressed
 		// Claude while it was thinking), so check again on each attempt.
 		startTyping()
-		reply, err := e.brain.Respond(ctx, snap.req)
+		reply, err := e.callBrain(c, snap.req)
 
 		e.mu.Lock()
 		now := e.clock.Now()
@@ -935,10 +973,35 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 			return
 		}
 		if err != nil {
-			e.stats.Errors++
-			e.logf("brain error in %s: %v", c.key, err)
+			notice := e.cfg.ErrorNotice
+			switch {
+			case errors.Is(err, ErrRefused):
+				// Not a failure: Claude (or a safety check on Anthropic's
+				// side) declined. Any partial answer was discarded by the
+				// Brain.
+				e.stats.Refusals++
+				e.logf("Claude declined to answer in %s", c.key)
+				notice = e.cfg.RefusalNotice
+			case errors.Is(err, ErrTurnTimeout):
+				e.stats.Errors++
+				e.stats.Timeouts++
+				e.logf("turn in %s took longer than %v and was cut off", c.key, e.cfg.TurnTimeout)
+			default:
+				e.stats.Errors++
+				e.logf("brain error in %s: %v", c.key, err)
+			}
+			if !snap.req.Direct {
+				// Follow-on and name-mention turns fail quietly: nobody is
+				// waiting for an answer, and Claude often says nothing in
+				// them anyway.
+				notice = ""
+			}
 			e.finishLocked(c, snap.n)
 			e.mu.Unlock()
+			if notice != "" {
+				endTyping()
+				e.sendNotice(c, lastTriggerID(snap.req), notice)
+			}
 			return
 		}
 
@@ -990,10 +1053,7 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		// Send outside the lock: sending can be slow and must not block
 		// incoming messages. The first piece is a Discord reply to the last
 		// message that prompted the turn.
-		replyTo := ""
-		if len(snap.req.Triggers) > 0 {
-			replyTo = snap.req.Triggers[len(snap.req.Triggers)-1].ID
-		}
+		replyTo := lastTriggerID(snap.req)
 		var sentIDs []string
 		var sentText []string
 		for i, p := range pieces {
@@ -1001,7 +1061,9 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 			if i == 0 {
 				to = replyTo
 			}
-			id, err := e.chat.Send(ctx, c.channelID, p, to)
+			sendCtx, cancel := e.deadline(e.cfg.SendTimeout, errSendTimeout)
+			id, err := e.chat.Send(sendCtx, c.channelID, p, to)
+			cancel()
 			if err != nil {
 				e.mu.Lock()
 				e.stats.Errors++
@@ -1035,6 +1097,126 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		e.mu.Unlock()
 		return
 	}
+}
+
+// ErrTurnTimeout is the error a turn ends with when its Brain call took
+// longer than Config.TurnTimeout. It is also the cause of the cancelled
+// context the Brain sees (context.Cause).
+var ErrTurnTimeout = errors.New("the turn took longer than its time limit")
+
+// errSendTimeout is the cause of a send's cancelled context.
+var errSendTimeout = errors.New("sending took longer than its time limit")
+
+// brainGrace is how long the engine waits, after cancelling a Brain call
+// that ran past TurnTimeout, for the Brain to return and report what the
+// call cost, before abandoning it.
+const brainGrace = 10 * time.Second
+
+// deadline returns a context that is cancelled, with cause, once d has
+// passed on the engine's clock (so tests can drive it with the fake clock),
+// and a function that releases it early. d <= 0 means no deadline.
+func (e *Engine) deadline(d time.Duration, cause error) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	if d <= 0 {
+		return ctx, func() { cancel(nil) }
+	}
+	t := e.clock.AfterFunc(d, func() { cancel(cause) })
+	return ctx, func() {
+		t.Stop()
+		cancel(nil)
+	}
+}
+
+// brainResult carries a Brain call's outcome between goroutines.
+type brainResult struct {
+	reply Reply
+	err   error
+}
+
+// callBrain makes one Brain call under Config.TurnTimeout. It is called
+// without e.mu held.
+//
+// The Brain must return promptly once its context is cancelled; the
+// production Brain passes the context to every API request, which the SDK
+// abandons on cancellation. As a safeguard against a Brain that does not,
+// the call runs on its own goroutine: if it has not returned brainGrace
+// after the deadline, the turn ends without it, and whatever it reports when
+// it does finally return is still added to the daily budget, because the API
+// calls it made are billed whether or not anything was posted.
+func (e *Engine) callBrain(c *conversation, req Request) (Reply, error) {
+	ctx, release := e.deadline(e.cfg.TurnTimeout, ErrTurnTimeout)
+	defer release()
+
+	done := make(chan brainResult, 1)
+	go func() {
+		r, err := e.brain.Respond(ctx, req)
+		done <- brainResult{r, err}
+	}()
+	finish := func(r brainResult) (Reply, error) {
+		if r.err != nil && context.Cause(ctx) == ErrTurnTimeout && !errors.Is(r.err, ErrTurnTimeout) {
+			// The Brain gave up because of the deadline; say so, keeping
+			// its own error for the log.
+			return r.reply, fmt.Errorf("%w: %w", ErrTurnTimeout, r.err)
+		}
+		return r.reply, r.err
+	}
+
+	select {
+	case r := <-done:
+		return finish(r)
+	case <-ctx.Done():
+	}
+
+	// The deadline passed. Give the Brain a moment to notice and report
+	// what it spent.
+	grace := make(chan struct{})
+	t := e.clock.AfterFunc(brainGrace, func() { close(grace) })
+	select {
+	case r := <-done:
+		t.Stop()
+		return finish(r)
+	case <-grace:
+	}
+
+	e.logf("the brain did not stop when the turn in %s was cut off; abandoning it", c.key)
+	go func() {
+		r := <-done
+		e.mu.Lock()
+		e.daily.AddCost(e.clock.Now(), r.reply.CostUSD)
+		e.saveStateLocked()
+		e.mu.Unlock()
+		e.logf("an abandoned turn in %s returned at last; its cost ($%.4f) was added to today's total", c.key, r.reply.CostUSD)
+	}()
+	return Reply{}, ErrTurnTimeout
+}
+
+// sendNotice posts a fixed ErrorNotice or RefusalNotice as a reply to
+// replyTo and records it in the transcript, so Claude knows on later turns
+// that the question was not answered, and so catch-up does not offer it
+// again. It is called without e.mu held.
+func (e *Engine) sendNotice(c *conversation, replyTo, text string) {
+	ctx, cancel := e.deadline(e.cfg.SendTimeout, errSendTimeout)
+	id, err := e.chat.Send(ctx, c.channelID, text, replyTo)
+	cancel()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err != nil {
+		e.stats.Errors++
+		e.logf("send failed in %s: %v", c.key, err)
+		return
+	}
+	e.stats.Notices++
+	c.history.Add(Entry{ID: id, AuthorID: e.cfg.Policy.BotUserID, IsSelf: true, Content: text, ReplyToID: replyTo, Time: e.clock.Now()})
+}
+
+// lastTriggerID returns the ID of the message a turn's reply answers: the
+// last of its triggers.
+func lastTriggerID(req Request) string {
+	if len(req.Triggers) == 0 {
+		return ""
+	}
+	return req.Triggers[len(req.Triggers)-1].ID
 }
 
 // finishLocked ends a turn: it drops the triggers the turn covered, clears

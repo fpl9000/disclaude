@@ -111,7 +111,9 @@ func (c *FakeClock) Advance(d time.Duration) {
 		if next == nil {
 			// Nothing more is due: settle at the target time and drop the
 			// timers that can never fire again.
-			c.now = target
+			if target.After(c.now) {
+				c.now = target
+			}
 			live := c.timers[:0]
 			for _, t := range c.timers {
 				if !t.stopped && !t.fired {
