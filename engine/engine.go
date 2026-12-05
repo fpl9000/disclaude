@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +94,13 @@ type Config struct {
 	// effect when there is no spending cap.
 	FollowOnReserve float64
 
+	// CatchUpMaxAge is how old a missed direct address may be and still be
+	// answered by catch-up (see Engine.CatchUp). Older ones are recorded as
+	// context but not answered, because a reply hours late usually lands in
+	// a conversation that has moved on. Zero turns catch-up answers off;
+	// missed messages are then only recorded.
+	CatchUpMaxAge time.Duration
+
 	// Daily caps across all conversations.
 	DailyMaxReplies int
 	DailyMaxUSD     float64
@@ -128,6 +136,7 @@ func DefaultConfig() Config {
 		FollowOnMaxSilent:      3,
 		FollowOnMaxReplies:     4,
 		FollowOnReserve:        0.30,
+		CatchUpMaxAge:          6 * time.Hour,
 		DailyMaxReplies:        300,
 		DailyMaxUSD:            1.00,
 	}
@@ -142,6 +151,7 @@ type Stats struct {
 	Regenerated int // turns redone because the conversation moved on
 	Limited     int // addresses or turns withheld by a rate limit or budget
 	Errors      int // Brain or Chat failures
+	CaughtUp    int // missed direct addresses offered to Claude by CatchUp
 }
 
 // pending is one message waiting for Claude's response.
@@ -150,6 +160,7 @@ type pending struct {
 	direct    bool
 	mentioned bool // used Claude's name without otherwise addressing it
 	followOn  bool // offered because Claude is following this conversation
+	late      bool // a missed message offered by CatchUp
 }
 
 // conversation is the engine's state for one channel, thread or DM.
@@ -198,6 +209,9 @@ type Engine struct {
 	userLimiter *WindowLimiter
 	daily       DailyBudget
 	paused      bool
+	// addresses is the newest direct address dealt with per conversation
+	// (see State.Addresses); it is persisted with the rest of the state.
+	addresses map[ConvKey]AddressMark
 	// stateErr explains why the engine started paused when the state file
 	// could not be loaded; it is shown by the status command and cleared by
 	// resume.
@@ -228,6 +242,7 @@ func New(cfg Config, chat Chat, brain Brain, clock Clock) *Engine {
 		convLimiter: NewWindowLimiter(cfg.ConvRepliesPerMinute, time.Minute),
 		userLimiter: NewWindowLimiter(cfg.UserAddressesPerWindow, cfg.UserWindow),
 		daily:       DailyBudget{MaxReplies: cfg.DailyMaxReplies, MaxUSD: cfg.DailyMaxUSD, Location: cfg.Location},
+		addresses:   make(map[ConvKey]AddressMark),
 	}
 	e.loadState()
 	return e
@@ -252,6 +267,9 @@ func (e *Engine) loadState() {
 	}
 	e.daily.Restore(st.Budget)
 	e.paused = st.Paused
+	for k, v := range st.Addresses {
+		e.addresses[ConvKey(k)] = v
+	}
 	if e.paused {
 		e.logf("starting paused, as the owner left it")
 	}
@@ -270,6 +288,12 @@ func (e *Engine) saveStateLocked() {
 		Version: StateVersion,
 		Budget:  e.daily.Snapshot(e.clock.Now()),
 		Paused:  e.paused,
+	}
+	if len(e.addresses) > 0 {
+		st.Addresses = make(map[string]AddressMark, len(e.addresses))
+		for k, v := range e.addresses {
+			st.Addresses[string(k)] = v
+		}
 	}
 	if err := e.cfg.State.Save(st); err != nil {
 		e.logf("saving state failed: %v", err)
@@ -324,16 +348,7 @@ func (e *Engine) HandleMessage(m Message) {
 		m.Time = now
 	}
 	c := e.conv(m)
-	c.history.Add(Entry{
-		ID:         m.ID,
-		AuthorID:   m.AuthorID,
-		AuthorName: m.AuthorName,
-		IsSelf:     m.AuthorID == e.cfg.Policy.BotUserID,
-		Content:    m.Content,
-		Time:       m.Time,
-		ReplyToID:  replyToID(m),
-		ReplyTo:    e.replyEntry(m),
-	})
+	c.history.Add(e.entryFor(m))
 
 	if d == OwnerCommand {
 		answer := e.runCommandLocked(c, m)
@@ -401,6 +416,184 @@ func (e *Engine) HandleMessage(m Message) {
 		e.armLocked(c)
 	}
 	e.mu.Unlock()
+}
+
+// CatchUp hands the engine messages from Discord's history that the bot may
+// have missed while it was not connected: the laptop was asleep, the
+// network dropped, or the process was not running. The Discord adapter calls
+// it on every Ready event (the first connection and every reconnect that
+// could not resume the old session), for each conversation Claude listens
+// in: the allowlisted channel, its active threads, and the DM channels of
+// people allowed to DM the bot. For each it passes the most recent messages
+// (about 50, fetched through REST), in any order and including messages the
+// engine has already seen; the engine sorts them, ignores duplicates and
+// decides what to do.
+//
+// For each conversation, CatchUp:
+//
+//   - Records the messages as context, as HandleMessage would, but only
+//     those newer than the newest message already in the transcript, so the
+//     transcript stays in time order. After a restart the transcript is
+//     empty, so this is also the backfill the design describes.
+//   - Finds the newest direct address that has not been dealt with: newer
+//     than the conversation's mark (see State.Addresses), not answered by a
+//     later message from Claude in the fetched history, and no older than
+//     Config.CatchUpMaxAge. Only that one is offered to Claude, as a direct
+//     address marked late, so that several hours offline cost one reply per
+//     conversation, not one per missed message. Earlier missed addresses
+//     still appear in the transcript, so Claude can answer them together.
+//   - Never runs an owner command sent while the bot was away, and never
+//     answers a name mention or ordinary chatter, which live messages may
+//     only get through follow-on mode.
+//
+// The usual limits apply: the offered address is charged to its author's
+// per-user limit, and the turn goes through the debounce, the per-
+// conversation limit, the daily budget and the pause flag like any other.
+func (e *Engine) CatchUp(msgs []Message) {
+	sorted := append([]Message(nil), msgs...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Time.Before(sorted[j].Time) })
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+
+	// Group by conversation, keeping time order within each.
+	var order []ConvKey
+	byConv := make(map[ConvKey][]Message)
+	for _, m := range sorted {
+		if e.cfg.Policy.Classify(m) == Ignore {
+			continue
+		}
+		k := m.Key()
+		if _, ok := byConv[k]; !ok {
+			order = append(order, k)
+		}
+		byConv[k] = append(byConv[k], m)
+	}
+
+	for _, k := range order {
+		ms := byConv[k]
+		c := e.conv(ms[0])
+
+		// Record what is newer than the transcript's newest line.
+		var newest time.Time
+		if ents := c.history.Entries(); len(ents) > 0 {
+			newest = ents[len(ents)-1].Time
+		}
+		for _, m := range ms {
+			if m.Time.IsZero() || m.Time.After(newest) || newest.IsZero() {
+				if c.history.Add(e.entryFor(m)) {
+					e.stats.Seen++
+				}
+			}
+		}
+
+		// Find the newest unanswered direct address.
+		if e.cfg.CatchUpMaxAge <= 0 {
+			continue
+		}
+		mark := e.addresses[k]
+		var pick *Message
+		for i := len(ms) - 1; i >= 0; i-- {
+			m := ms[i]
+			if m.AuthorID == e.cfg.Policy.BotUserID {
+				// Claude spoke after anything older: those were answered.
+				break
+			}
+			if m.Time.IsZero() || !mark.newerThan(m.ID, m.Time) {
+				break
+			}
+			if e.cfg.Policy.Classify(m) == Direct {
+				pick = &ms[i]
+				break
+			}
+		}
+		if pick == nil {
+			continue
+		}
+		if now.Sub(pick.Time) > e.cfg.CatchUpMaxAge {
+			e.logf("catch-up: missed address in %s is too old to answer", k)
+			continue
+		}
+		if c.hasTrigger(pick.ID) {
+			continue // already waiting for an answer
+		}
+		if !e.userLimiter.Take(pick.AuthorID, now) {
+			e.stats.Limited++
+			e.logf("per-user limit: not catching up a message in %s", k)
+			continue
+		}
+		e.stats.CaughtUp++
+		e.logf("catch-up: answering a missed address in %s", k)
+		c.triggers = append(c.triggers, pending{msg: *pick, direct: true, late: true})
+		if !c.inFlight {
+			e.armLocked(c)
+		} else {
+			c.stale = true
+		}
+	}
+}
+
+// hasTrigger reports whether the message with the given ID is already
+// waiting for an answer.
+func (c *conversation) hasTrigger(id string) bool {
+	for _, p := range c.triggers {
+		if p.msg.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// markHandledLocked records that the direct addresses among ts have been
+// dealt with (answered, met with silence, or withheld by a limit), so that
+// catch-up never answers them again, and saves the state if the mark moved.
+// The caller holds e.mu.
+func (e *Engine) markHandledLocked(c *conversation, ts []pending) {
+	mark, changed := e.addresses[c.key], false
+	for _, p := range ts {
+		if !p.direct || p.msg.Time.IsZero() {
+			continue
+		}
+		if mark.newerThan(p.msg.ID, p.msg.Time) {
+			mark, changed = AddressMark{ID: p.msg.ID, Time: p.msg.Time}, true
+		}
+	}
+	if !changed {
+		return
+	}
+	e.addresses[c.key] = mark
+	// Keep the state file small: drop the oldest marks beyond the cap.
+	for len(e.addresses) > MaxAddressMarks {
+		var oldestKey ConvKey
+		var oldest time.Time
+		first := true
+		for k, v := range e.addresses {
+			if first || v.Time.Before(oldest) {
+				oldestKey, oldest, first = k, v.Time, false
+			}
+		}
+		delete(e.addresses, oldestKey)
+	}
+	// A damaged state file stays untouched until the owner resumes or
+	// pauses the bot (see loadState); the mark is kept in memory meanwhile.
+	if e.stateErr == "" {
+		e.saveStateLocked()
+	}
+}
+
+// entryFor turns an incoming message into a transcript entry.
+func (e *Engine) entryFor(m Message) Entry {
+	return Entry{
+		ID:         m.ID,
+		AuthorID:   m.AuthorID,
+		AuthorName: m.AuthorName,
+		IsSelf:     m.AuthorID == e.cfg.Policy.BotUserID,
+		Content:    m.Content,
+		Time:       m.Time,
+		ReplyToID:  replyToID(m),
+		ReplyTo:    e.replyEntry(m),
+	}
 }
 
 // engagedLocked reports whether Claude is following conversation c at time
@@ -491,6 +684,7 @@ func (e *Engine) startTurnLocked(c *conversation) (snapshot, bool) {
 		// Go quiet rather than post an error; the owner can ask why.
 		e.stats.Limited++
 		e.logf("%s: not answering %d message(s) in %s", reason, len(c.triggers), c.key)
+		e.markHandledLocked(c, c.triggers)
 		c.triggers = nil
 		return snapshot{}, false
 	}
@@ -520,6 +714,9 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		}
 		if p.followOn {
 			req.FollowOn = true
+		}
+		if p.late {
+			req.Late = true
 		}
 	}
 	return snapshot{req: req, n: len(c.triggers)}
@@ -686,6 +883,7 @@ func (e *Engine) finishLocked(c *conversation, answered int) {
 	if answered > len(c.triggers) {
 		answered = len(c.triggers) // "forget" may have cleared them meanwhile
 	}
+	e.markHandledLocked(c, c.triggers[:answered])
 	c.triggers = c.triggers[answered:]
 	c.inFlight = false
 	c.stale = false

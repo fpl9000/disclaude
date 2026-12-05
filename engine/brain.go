@@ -50,6 +50,12 @@ type Request struct {
 	// there is no ambient mode.
 	FollowOn bool
 
+	// Late is true when at least one trigger is a missed message offered by
+	// Engine.CatchUp: it was sent while the bot was not connected, so the
+	// reply is late. Claude is told so, and asked to check whether the
+	// question still matters.
+	Late bool
+
 	// BudgetUSD is how much of today's spending cap the turn may use: what
 	// is left when the turn starts, less the reserve for direct questions
 	// when nobody addressed Claude in the turn (see Config.FollowOnReserve).
