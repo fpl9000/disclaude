@@ -380,7 +380,8 @@ func TestBrainErrorDoesNotWedge(t *testing.T) {
 	h.clock.Advance(5 * time.Second)
 	h.eng.HandleMessage(msg("m2", "sam", "hello?", true))
 	h.clock.Advance(5 * time.Second)
-	if sent := h.chat.Sent(); len(sent) != 1 || sent[0].Text != "back now" {
+	// The failed turn gets the error notice; the next one is answered.
+	if sent := h.chat.Sent(); len(sent) != 2 || sent[0].Text != DefaultConfig().ErrorNotice || sent[1].Text != "back now" {
 		t.Fatalf("unexpected sends: %+v", sent)
 	}
 	if s := h.eng.Stats(); s.Errors != 1 {
