@@ -122,8 +122,8 @@ func TestUnreadableStateStartsPaused(t *testing.T) {
 		t.Fatal("answered with an unreadable state file")
 	}
 	h.eng.HandleMessage(msg("c1", "fran", "!disclaude status", false))
-	sent := h.chat.Sent()
-	if last := sent[len(sent)-1].Text; !strings.Contains(last, "state file could not be read") {
+	dms := h.chat.DMs()
+	if last := dms[len(dms)-1].Text; !strings.Contains(last, "state file could not be read") {
 		t.Fatalf("status does not explain the pause: %q", last)
 	}
 	if store.saves != 0 {

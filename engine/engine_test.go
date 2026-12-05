@@ -263,11 +263,19 @@ func TestOwnerCommands(t *testing.T) {
 		t.Fatalf("non-owner command had an effect (calls=%d)", n)
 	}
 
-	// The owner can, and gets an immediate acknowledgement.
+	// The owner can. The answer comes by DM, with a ✅ on the command in
+	// the channel, and nothing is posted there.
+	before := len(h.chat.Sent())
 	h.eng.HandleMessage(msg("c2", "fran", "!disclaude pause", false))
-	sent := h.chat.Sent()
-	if last := sent[len(sent)-1]; !strings.HasPrefix(last.Text, "Paused") || last.ReplyTo != "c2" {
-		t.Fatalf("pause not acknowledged: %+v", last)
+	dms := h.chat.DMs()
+	if len(dms) != 1 || !strings.HasPrefix(dms[0].Text, "Paused") || dms[0].UserID != "fran" {
+		t.Fatalf("pause not answered by DM: %+v", dms)
+	}
+	if r := h.chat.Reactions(); len(r) != 1 || r[0] != (Reaction{ChannelID: "general", MessageID: "c2", Emoji: "✅"}) {
+		t.Fatalf("command not acknowledged with a reaction: %+v", r)
+	}
+	if n := len(h.chat.Sent()); n != before {
+		t.Fatalf("command answered in the channel (%d new sends)", n-before)
 	}
 	h.eng.HandleMessage(msg("m2", "sam", "hey", true))
 	h.clock.Advance(5 * time.Second)
@@ -283,9 +291,16 @@ func TestOwnerCommands(t *testing.T) {
 	}
 
 	h.eng.HandleMessage(msg("c4", "fran", "!disclaude status", false))
-	sent = h.chat.Sent()
-	if last := sent[len(sent)-1]; !strings.HasPrefix(last.Text, "Status: listening") {
+	dms = h.chat.DMs()
+	if last := dms[len(dms)-1]; !strings.HasPrefix(last.Text, "Status: listening") {
 		t.Fatalf("status: %q", last.Text)
+	}
+
+	// Only the owner's commands stay out of the transcript; the same text
+	// from anyone else is conversation.
+	tr := h.eng.Transcript("ch:general")
+	if !strings.Contains(tr, "]: !disclaude pause") || strings.Contains(tr, "fran") {
+		t.Fatalf("transcript:\n%s", tr)
 	}
 
 	h.eng.HandleMessage(msg("c5", "fran", "!disclaude forget", false))
