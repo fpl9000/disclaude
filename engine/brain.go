@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // Request is what the engine asks the Brain to respond to.
@@ -74,6 +75,29 @@ type Request struct {
 	// lists them, and the Brain sends each one as an image block placed
 	// before the user turn's text (see Brain).
 	Images []Image
+
+	// Now is the time the turn started, in the engine's configured time zone
+	// (Config.Location). RenderUserTurn tells Claude the date and time from
+	// it, near the end of the user turn so that the cached prefix stays the
+	// same (see "Prompt layout and caching" under Brain). Zero leaves it out.
+	Now time.Time
+}
+
+// CanSaveNotes reports whether Claude may save or remove notes in this
+// turn: only in the server channel and its threads (no trigger is a DM), and
+// only when someone addressed Claude or used its name, never on a turn that
+// is only a follow-on. The Brain offers the remember tool on every request,
+// so that the tool list (the start of the cached prefix) never changes, and
+// enforces this rule itself: when CanSaveNotes is false it answers any
+// remember call with an error result and changes nothing. RenderUserTurn
+// tells Claude beforehand, so such a call is rare.
+func (r Request) CanSaveNotes() bool {
+	for _, t := range r.Triggers {
+		if t.IsDM {
+			return false
+		}
+	}
+	return r.Direct || r.Mentioned
 }
 
 // Image is one picture offered to Claude in a turn.
@@ -165,13 +189,43 @@ const (
 // call; a turn in which it saves something is two.
 //
 // Where memory applies. The notes belong to the server channel and its
-// threads. In a DM (the triggers have IsDM set) the Brain neither renders
-// the notes nor offers the remember tool. Elsewhere it renders the notes on
-// every turn but offers the tool only when Request.Direct or
-// Request.Mentioned is true, never on a turn that is only a follow-on, so a
-// note is always saved while someone is talking to Claude. Every save or removal is logged with the time, the
+// threads. In a DM (the triggers have IsDM set) the Brain does not render the
+// notes. Saving follows Request.CanSaveNotes: only in the server channel and
+// only when someone addressed Claude or used its name, never on a turn that
+// is only a follow-on, so a note is always saved while someone is talking to
+// Claude. The remember tool is still listed on every request, including DMs
+// and follow-on turns, because changing the tool list would change the start
+// of the cached prefix (see "Prompt layout and caching" below); when
+// CanSaveNotes is false the Brain answers a remember call with a tool_result
+// that has is_error set and says notes cannot be changed in this turn, and
+// changes nothing. Every save or removal is logged with the time, the
 // conversation, the user IDs of the triggers' authors, the action and the
 // note's length, never the note's text.
+//
+// Prompt layout and caching. Prompt caching matches the exact bytes of the
+// request from the start (tools, then system, then messages), and any
+// difference invalidates everything after it, so the request is laid out
+// from the most stable part to the least:
+//
+//  1. tools: web search, then remember, always both, in that order, with
+//     the same definitions;
+//  2. system: the system prompt, which holds nothing that changes from turn
+//     to turn, with a cache_control breakpoint (5-minute lifetime) on its
+//     last block, which caches the tools and the system prompt together;
+//  3. one user message: the pictures, the saved notes, then RenderUserTurn's
+//     text, which ends with the per-turn parts (the current date and time,
+//     whether notes may be saved, and the messages to answer).
+//
+// The user message carries no breakpoint. It differs from one turn to the
+// next, and most turns are a single API call, so a cache write on it (at
+// 1.25 times the input price) would rarely be read back. Model, thinking and
+// effort are fixed, since changing any of them also invalidates the cache.
+// The cached prefix must be at least 512 tokens for Sonnet 5.5, or it is
+// silently not cached; the default system prompt plus the two tools is
+// estimated at a little over that. The Brain logs each response's
+// cache_read_input_tokens and cache_creation_input_tokens so that stage 2
+// can confirm the prefix is cached when turns come within 5 minutes of each
+// other.
 //
 // The web search tool runs on Anthropic's servers within a single API call.
 // A long search can end a response with stop reason "pause_turn", which the

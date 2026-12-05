@@ -829,6 +829,14 @@ func (e *Engine) startTurnLocked(c *conversation) (snapshot, bool) {
 	return e.snapshotLocked(c), true
 }
 
+// location returns the configured time zone, or UTC when none is set.
+func (e *Engine) location() *time.Location {
+	if e.cfg.Location != nil {
+		return e.cfg.Location
+	}
+	return time.UTC
+}
+
 // snapshotLocked captures the Brain request for c's current state. The
 // caller holds e.mu.
 func (e *Engine) snapshotLocked(c *conversation) snapshot {
@@ -838,6 +846,7 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		Transcript:   c.history.Render(e.cfg.SelfName),
 		Quoted:       RenderEntries(c.history.Quoted(MaxQuotedMessages), e.cfg.SelfName),
 		SelfName:     e.cfg.SelfName,
+		Now:          e.clock.Now().In(e.location()),
 	}
 	req.BudgetUSD = e.turnBudgetLocked(followOnOnly(c.triggers), e.clock.Now())
 	for _, p := range c.triggers {
