@@ -20,6 +20,11 @@ type Entry struct {
 	// ReplyToID is the ID of the message this one replies to, or empty.
 	ReplyToID string
 
+	// Attachments are the message's attachments. Content already names them
+	// (see Message.Text); they are kept so that the engine can show Claude
+	// an image posted just before someone asks about it (see Request.Images).
+	Attachments []Attachment
+
 	// ReplyTo is a copy of the replied-to message, kept so that the
 	// transcript can say who is being answered, and so the message can be
 	// quoted to Claude after it has fallen out of the transcript window

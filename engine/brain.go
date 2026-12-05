@@ -64,6 +64,24 @@ type Request struct {
 	// starts while some of its share is left, so BudgetUSD is then greater
 	// than zero.
 	BudgetUSD float64
+
+	// Images are the pictures Claude is shown in this turn, oldest first, at
+	// most Config.MaxImagesPerTurn of them: those attached to the triggers,
+	// to the messages the triggers reply to, and to messages posted shortly
+	// before the first trigger (Config.ImageLookback), so that "@Claude
+	// what's in this picture?" works whether the picture came with the
+	// question, was replied to, or was posted a moment before. RenderUserTurn
+	// lists them, and the Brain sends each one as an image block placed
+	// before the user turn's text (see Brain).
+	Images []Image
+}
+
+// Image is one picture offered to Claude in a turn.
+type Image struct {
+	Attachment
+	MessageID  string // the message it was attached to
+	AuthorID   string // who posted it
+	AuthorName string
 }
 
 // Reply is the Brain's answer.
@@ -108,6 +126,16 @@ const (
 // DefaultEffort, the system prompt cached, the web search tool, and the
 // bot's own "remember" tool, and will use RenderUserTurn and
 // ParseModelOutput from prompt.go.
+//
+// Images: for each Request.Images entry the Brain downloads the file from
+// its URL (Discord's CDN, which needs no authentication but whose links
+// expire, so the Brain does not pass the link itself to the API), shrinks it
+// so its longer side is at most 1,568 pixels, and sends it base64-encoded as
+// an image block ahead of the user turn's text, in order. At that size a
+// photo costs about 2,300 input tokens (the API charges one token per 28 by
+// 28 pixel patch), about half a cent at Sonnet 5.5's prices, and the cost is
+// counted in CostUSD like any other input. An image that cannot be
+// downloaded or decoded is left out, and the turn goes ahead without it.
 //
 // Memory. The Brain does not use Anthropic's memory tool, because listing it
 // makes the API tell Claude to read its memory directory before anything

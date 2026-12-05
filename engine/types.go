@@ -90,6 +90,36 @@ type Message struct {
 type Attachment struct {
 	Filename    string // as uploaded, for example "cat.jpg"
 	ContentType string // MIME type reported by Discord, for example "image/jpeg"; may be empty
+	URL         string // where the Brain can download it (Discord's CDN link, which expires after a while)
+	Size        int    // in bytes, as reported by Discord; zero if unknown
+}
+
+// MaxImageBytes is the largest attachment offered to Claude as an image. The
+// Brain downloads and shrinks each image before sending it, so this only
+// keeps it from downloading something huge.
+const MaxImageBytes = 20 << 20
+
+// IsImage reports whether Claude can be shown the attachment: a JPEG, PNG,
+// GIF or WebP file (the formats the Claude API accepts; only a GIF's first
+// frame is used), with a download link, no larger than MaxImageBytes. The
+// type comes from Discord's content type, or from the file name's extension
+// when Discord gave none.
+func (a Attachment) IsImage() bool {
+	if a.URL == "" || a.Size > MaxImageBytes {
+		return false
+	}
+	switch strings.ToLower(a.ContentType) {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+		return true
+	case "":
+		name := strings.ToLower(a.Filename)
+		for _, ext := range []string{".jpg", ".jpeg", ".png", ".gif", ".webp"} {
+			if strings.HasSuffix(name, ext) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // MaxAttachmentNameChars caps how much of an attachment's file name is shown.

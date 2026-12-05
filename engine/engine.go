@@ -107,6 +107,16 @@ type Config struct {
 	// turns; they only change the transcript.
 	EditAddressMaxAge time.Duration
 
+	// MaxImagesPerTurn is how many pictures Claude may be shown in one turn
+	// (see Request.Images). Zero turns image viewing off: attachments are
+	// then only named in the text.
+	MaxImagesPerTurn int
+
+	// ImageLookback is how long before a turn's first trigger a picture may
+	// have been posted and still be shown to Claude with it, so that a
+	// question asked just after posting a picture can be answered.
+	ImageLookback time.Duration
+
 	// Daily caps across all conversations.
 	DailyMaxReplies int
 	DailyMaxUSD     float64
@@ -144,6 +154,8 @@ func DefaultConfig() Config {
 		FollowOnReserve:        0.30,
 		CatchUpMaxAge:          6 * time.Hour,
 		EditAddressMaxAge:      time.Hour,
+		MaxImagesPerTurn:       3,
+		ImageLookback:          5 * time.Minute,
 		DailyMaxReplies:        300,
 		DailyMaxUSD:            1.00,
 	}
@@ -593,14 +605,15 @@ func (e *Engine) markHandledLocked(c *conversation, ts []pending) {
 // entryFor turns an incoming message into a transcript entry.
 func (e *Engine) entryFor(m Message) Entry {
 	return Entry{
-		ID:         m.ID,
-		AuthorID:   m.AuthorID,
-		AuthorName: m.AuthorName,
-		IsSelf:     m.AuthorID == e.cfg.Policy.BotUserID,
-		Content:    m.Text(),
-		Time:       m.Time,
-		ReplyToID:  replyToID(m),
-		ReplyTo:    e.replyEntry(m),
+		ID:          m.ID,
+		AuthorID:    m.AuthorID,
+		AuthorName:  m.AuthorName,
+		IsSelf:      m.AuthorID == e.cfg.Policy.BotUserID,
+		Content:     m.Text(),
+		Time:        m.Time,
+		Attachments: m.Attachments,
+		ReplyToID:   replyToID(m),
+		ReplyTo:     e.replyEntry(m),
 	}
 }
 
@@ -807,7 +820,67 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 			req.Late = true
 		}
 	}
+	req.Images = e.turnImagesLocked(c)
 	return snapshot{req: req, n: len(c.triggers)}
+}
+
+// turnImagesLocked picks the pictures to show Claude in a turn (see
+// Request.Images): newest first, from the triggers, then from the messages
+// they reply to, then from other people's (not Claude's) messages posted
+// within Config.ImageLookback before the first trigger, up to
+// Config.MaxImagesPerTurn, without repeats; it returns them oldest first.
+// The caller holds e.mu.
+func (e *Engine) turnImagesLocked(c *conversation) []Image {
+	max := e.cfg.MaxImagesPerTurn
+	if max <= 0 || len(c.triggers) == 0 {
+		return nil
+	}
+	var out []Image
+	seen := make(map[string]bool)
+	add := func(msgID, authorID, authorName string, atts []Attachment) {
+		for i := len(atts) - 1; i >= 0 && len(out) < max; i-- {
+			a := atts[i]
+			if !a.IsImage() || seen[a.URL] {
+				continue
+			}
+			seen[a.URL] = true
+			out = append(out, Image{Attachment: a, MessageID: msgID, AuthorID: authorID, AuthorName: authorName})
+		}
+	}
+	entries := c.history.Entries()
+	byID := make(map[string]Entry, len(entries))
+	for _, en := range entries {
+		if en.ID != "" {
+			byID[en.ID] = en
+		}
+	}
+	for i := len(c.triggers) - 1; i >= 0; i-- {
+		m := c.triggers[i].msg
+		add(m.ID, m.AuthorID, m.AuthorName, m.Attachments)
+	}
+	for i := len(c.triggers) - 1; i >= 0; i-- {
+		m := c.triggers[i].msg
+		if en, ok := byID[m.ID]; ok && en.ReplyTo != nil && !en.ReplyTo.IsSelf {
+			add(en.ReplyTo.ID, en.ReplyTo.AuthorID, en.ReplyTo.AuthorName, en.ReplyTo.Attachments)
+		}
+	}
+	first := c.triggers[0].msg.Time
+	if e.cfg.ImageLookback > 0 && !first.IsZero() {
+		for i := len(entries) - 1; i >= 0 && len(out) < max; i-- {
+			en := entries[i]
+			if en.IsSelf || en.Time.IsZero() || en.Time.After(first) {
+				continue
+			}
+			if first.Sub(en.Time) > e.cfg.ImageLookback {
+				break
+			}
+			add(en.ID, en.AuthorID, en.AuthorName, en.Attachments)
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
 }
 
 // runTurn performs one turn: typing indicator (on direct turns only), Brain
@@ -1144,12 +1217,13 @@ func (e *Engine) replyEntry(m Message) *Entry {
 	}
 	r := m.ReplyTo
 	return &Entry{
-		ID:         r.ID,
-		AuthorID:   r.AuthorID,
-		AuthorName: r.AuthorName,
-		IsSelf:     e.cfg.Policy.BotUserID != "" && r.AuthorID == e.cfg.Policy.BotUserID,
-		Content:    r.Content,
-		Time:       r.Time,
+		ID:          r.ID,
+		AuthorID:    r.AuthorID,
+		AuthorName:  r.AuthorName,
+		IsSelf:      e.cfg.Policy.BotUserID != "" && r.AuthorID == e.cfg.Policy.BotUserID,
+		Content:     r.Text(),
+		Time:        r.Time,
+		Attachments: r.Attachments,
 	}
 }
 
