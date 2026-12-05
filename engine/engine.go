@@ -269,7 +269,34 @@ type Engine struct {
 	// resume.
 	stateErr string
 	stats    Stats
+
+	// dmEchoes holds the text of command answers sent by DM whose echo
+	// from the Gateway has not arrived yet, so that the echo can be kept
+	// out of the DM conversation's transcript (see HandleMessage).
+	dmEchoes []dmEcho
+
+	// base is the parent of every context the engine creates (Brain
+	// calls, sends, typing). Shutdown cancels it, with ErrShuttingDown as
+	// the cause, to cut off turns that outlast the shutdown grace period.
+	base       context.Context
+	cancelBase context.CancelCauseFunc
+	// closing is set by Shutdown: no new input is taken and no new turn
+	// starts. turns counts turns in progress, for Shutdown to wait on.
+	closing bool
+	turns   sync.WaitGroup
 }
+
+// dmEcho is a command answer sent by DM, waiting for its echo.
+type dmEcho struct {
+	text string
+	at   time.Time
+}
+
+// dmEchoMaxAge is how long the engine waits for the echo of a DM it sent
+// before it stops looking for it. The Gateway delivers echoes within a
+// second or two; the limit only keeps the list from growing if an adapter
+// never delivers them.
+const dmEchoMaxAge = time.Minute
 
 // New creates an Engine. clock may be nil, meaning RealClock.
 func New(cfg Config, chat Chat, brain Brain, clock Clock) *Engine {
@@ -296,6 +323,7 @@ func New(cfg Config, chat Chat, brain Brain, clock Clock) *Engine {
 		daily:       DailyBudget{MaxReplies: cfg.DailyMaxReplies, MaxUSD: cfg.DailyMaxUSD, Location: cfg.Location},
 		addresses:   make(map[ConvKey]AddressMark),
 	}
+	e.base, e.cancelBase = context.WithCancelCause(context.Background())
 	e.loadState()
 	return e
 }
@@ -390,7 +418,7 @@ func (e *Engine) conv(m Message) *conversation {
 func (e *Engine) HandleMessage(m Message) {
 	e.mu.Lock()
 	d := e.cfg.Policy.Classify(m)
-	if d == Ignore {
+	if d == Ignore || e.closing {
 		e.mu.Unlock()
 		return
 	}
@@ -400,19 +428,25 @@ func (e *Engine) HandleMessage(m Message) {
 		m.Time = now
 	}
 	c := e.conv(m)
-	c.history.Add(e.entryFor(m))
 
 	if d == OwnerCommand {
+		// Commands are kept out of the transcript: they are instructions
+		// to the bot, not conversation, and Claude has no use for them.
+		// The answer goes to the owner by DM, so status figures never
+		// appear in a shared channel; see answerCommand.
 		answer := e.runCommandLocked(c, m)
+		e.dmEchoes = append(e.pruneEchoesLocked(now), dmEcho{text: answer, at: now})
 		e.mu.Unlock()
-		ctx, cancel := e.deadline(e.cfg.SendTimeout, errSendTimeout)
-		_, err := e.chat.Send(ctx, m.ChannelID, answer, m.ID)
-		cancel()
-		if err != nil {
-			e.logf("command reply failed in %s: %v", c.key, err)
-		}
+		e.answerCommand(m, answer)
 		return
 	}
+
+	if m.IsDM && m.AuthorID == e.cfg.Policy.BotUserID && e.takeEchoLocked(m.Content, now) {
+		// The echo of a command answer sent by DM: not conversation.
+		e.mu.Unlock()
+		return
+	}
+	c.history.Add(e.entryFor(m))
 
 	// Claude's own echoed messages need nothing more.
 	if m.AuthorID == e.cfg.Policy.BotUserID {
@@ -510,13 +544,17 @@ func (e *Engine) CatchUp(msgs []Message) {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closing {
+		return
+	}
 	now := e.clock.Now()
 
 	// Group by conversation, keeping time order within each.
 	var order []ConvKey
 	byConv := make(map[ConvKey][]Message)
 	for _, m := range sorted {
-		if e.cfg.Policy.Classify(m) == Ignore {
+		// Owner commands stay out of the transcript, as they do live.
+		if d := e.cfg.Policy.Classify(m); d == Ignore || d == OwnerCommand {
 			continue
 		}
 		k := m.Key()
@@ -686,7 +724,7 @@ func (e *Engine) HandleEdit(m Message) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	c := e.convs[m.Key()]
-	if c == nil {
+	if c == nil || e.closing {
 		return
 	}
 	text := m.Text()
@@ -758,6 +796,9 @@ func (e *Engine) HandleDelete(key ConvKey, messageID string) {
 
 // armLocked (re)starts the quiet-period timer for c. The caller holds e.mu.
 func (e *Engine) armLocked(c *conversation) {
+	if e.closing {
+		return // shutting down: no new turns
+	}
 	now := e.clock.Now()
 	if c.timer == nil {
 		c.firstPending = now
@@ -786,6 +827,10 @@ func (e *Engine) onTimer(key ConvKey, gen int) {
 		return
 	}
 	c.timer = nil
+	if e.closing {
+		e.mu.Unlock()
+		return
+	}
 	if c.inFlight {
 		// A generation is running; it will notice and regenerate, or re-arm
 		// afterwards for whatever it did not cover.
@@ -794,8 +839,14 @@ func (e *Engine) onTimer(key ConvKey, gen int) {
 		return
 	}
 	snap, ok := e.startTurnLocked(c)
+	if ok {
+		// Counted under the lock, before Shutdown can set closing, so
+		// that Shutdown's Wait always sees this turn.
+		e.turns.Add(1)
+	}
 	e.mu.Unlock()
 	if ok {
+		defer e.turns.Done()
 		e.runTurn(c, snap)
 	}
 }
@@ -933,7 +984,7 @@ func (e *Engine) turnImagesLocked(c *conversation) []Image {
 func (e *Engine) runTurn(c *conversation, snap snapshot) {
 	// ctx lives as long as the turn; the typing indicator is tied to it.
 	// Each Brain call and each send gets its own deadline on top.
-	ctx, cancelTurn := context.WithCancel(context.Background())
+	ctx, cancelTurn := context.WithCancel(e.base)
 	defer cancelTurn()
 
 	// The typing indicator is shown only when someone addressed Claude
@@ -981,6 +1032,17 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 			e.mu.Unlock()
 			return
 		}
+		if errors.Is(err, ErrShuttingDown) {
+			// Cut off by Shutdown. Nothing is posted, and the turn's
+			// messages are not marked as dealt with, so catch-up answers
+			// a direct address among them after the restart.
+			e.logf("turn in %s was cut off by the shutdown", c.key)
+			c.triggers = nil
+			c.inFlight = false
+			c.stale = false
+			e.mu.Unlock()
+			return
+		}
 		if err != nil {
 			notice := e.cfg.ErrorNotice
 			switch {
@@ -1023,7 +1085,7 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 		// too. If the first call used up the day's budget, post the draft
 		// as it is: it has already been paid for, and sending it costs
 		// nothing more.
-		if c.stale && attempt == 0 {
+		if c.stale && attempt == 0 && !e.closing {
 			// The check uses the turn's current kind: if someone addressed
 			// Claude meanwhile, the regenerated turn may use the reserve.
 			if out, why := e.budgetBlockedLocked(followOnOnly(c.triggers), now); out {
@@ -1086,6 +1148,16 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 
 		e.mu.Lock()
 		now = e.clock.Now()
+		if len(sentIDs) == 0 && context.Cause(e.base) == ErrShuttingDown {
+			// The shutdown cut the send off: as for a cut-off Brain call,
+			// leave the turn's messages for catch-up.
+			e.logf("the reply in %s was cut off by the shutdown", c.key)
+			c.triggers = nil
+			c.inFlight = false
+			c.stale = false
+			e.mu.Unlock()
+			return
+		}
 		for i := range sentIDs {
 			ent := Entry{ID: sentIDs[i], AuthorID: e.cfg.Policy.BotUserID, IsSelf: true, Content: sentText[i], Time: now}
 			if i == 0 {
@@ -1121,11 +1193,18 @@ var errSendTimeout = errors.New("sending took longer than its time limit")
 // call cost, before abandoning it.
 const brainGrace = 10 * time.Second
 
+// shutdownBrainGrace is the same wait when Shutdown cut the call off.
+const shutdownBrainGrace = time.Second
+
+// ErrShuttingDown is the cause of the contexts Shutdown cancels, and the
+// error a turn cut off by Shutdown ends with.
+var ErrShuttingDown = errors.New("the bot is shutting down")
+
 // deadline returns a context that is cancelled, with cause, once d has
 // passed on the engine's clock (so tests can drive it with the fake clock),
 // and a function that releases it early. d <= 0 means no deadline.
 func (e *Engine) deadline(d time.Duration, cause error) (context.Context, func()) {
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(e.base)
 	if d <= 0 {
 		return ctx, func() { cancel(nil) }
 	}
@@ -1162,6 +1241,9 @@ func (e *Engine) callBrain(c *conversation, req Request) (Reply, error) {
 		done <- brainResult{r, err}
 	}()
 	finish := func(r brainResult) (Reply, error) {
+		if r.err != nil && context.Cause(ctx) == ErrShuttingDown && !errors.Is(r.err, ErrShuttingDown) {
+			return r.reply, fmt.Errorf("%w: %w", ErrShuttingDown, r.err)
+		}
 		if r.err != nil && context.Cause(ctx) == ErrTurnTimeout && !errors.Is(r.err, ErrTurnTimeout) {
 			// The Brain gave up because of the deadline; say so, keeping
 			// its own error for the log.
@@ -1176,10 +1258,16 @@ func (e *Engine) callBrain(c *conversation, req Request) (Reply, error) {
 	case <-ctx.Done():
 	}
 
-	// The deadline passed. Give the Brain a moment to notice and report
-	// what it spent.
+	// The deadline passed, or the bot is shutting down. Give the Brain a
+	// moment to notice and report what it spent; only a short one when
+	// shutting down, because Windows ends the process about five seconds
+	// after asking it to stop.
+	wait, cause := brainGrace, ErrTurnTimeout
+	if context.Cause(ctx) == ErrShuttingDown {
+		wait, cause = shutdownBrainGrace, ErrShuttingDown
+	}
 	grace := make(chan struct{})
-	t := e.clock.AfterFunc(brainGrace, func() { close(grace) })
+	t := e.clock.AfterFunc(wait, func() { close(grace) })
 	select {
 	case r := <-done:
 		t.Stop()
@@ -1196,7 +1284,7 @@ func (e *Engine) callBrain(c *conversation, req Request) (Reply, error) {
 		e.mu.Unlock()
 		e.logf("an abandoned turn in %s returned at last; its cost ($%.4f) was added to today's total", c.key, r.reply.CostUSD)
 	}()
-	return Reply{}, ErrTurnTimeout
+	return Reply{}, cause
 }
 
 // sendNotice posts a fixed ErrorNotice or RefusalNotice as a reply to
@@ -1371,10 +1459,144 @@ func (e *Engine) runCommandLocked(c *conversation, m Message) string {
 		c.engagedUntil = time.Time{}
 		c.followOnSilent = 0
 		c.followOnReplies = 0
-		return "I've forgotten this conversation's history."
+		return "I've forgotten the history of the conversation where you sent that."
 	default:
 		return "Owner commands: status, pause, resume, forget."
 	}
+}
+
+// answerCommand sends an owner command's answer to the owner by DM and,
+// when the command was typed in a channel, adds a ✅ reaction to it there so
+// the owner can see it arrived. If the DM cannot be sent (for example
+// because the owner's privacy settings refuse DMs from the bot), the
+// command still took effect: the engine adds ⚠️ instead and logs the
+// answer, and never falls back to posting it in the channel. It is called
+// without e.mu held.
+func (e *Engine) answerCommand(m Message, answer string) {
+	ctx, cancel := e.deadline(e.cfg.SendTimeout, errSendTimeout)
+	defer cancel()
+	_, err := e.chat.SendDM(ctx, e.cfg.Policy.OwnerID, answer)
+	emoji := "✅"
+	if err != nil {
+		e.mu.Lock()
+		e.stats.Errors++
+		e.dropEchoLocked(answer)
+		e.mu.Unlock()
+		e.logf("could not DM the owner the answer to a command (%v); the answer was: %s", err, answer)
+		emoji = "⚠️"
+	} else if m.IsDM {
+		return // the answer is right there in the DM
+	}
+	rctx, rcancel := e.deadline(e.cfg.SendTimeout, errSendTimeout)
+	defer rcancel()
+	if err := e.chat.React(rctx, m.ChannelID, m.ID, emoji); err != nil {
+		e.logf("could not react to a command in %s: %v", m.Key(), err)
+	}
+}
+
+// pruneEchoesLocked drops DM echoes that are too old to still arrive and
+// returns the rest. The caller holds e.mu.
+func (e *Engine) pruneEchoesLocked(now time.Time) []dmEcho {
+	kept := e.dmEchoes[:0]
+	for _, x := range e.dmEchoes {
+		if now.Sub(x.at) <= dmEchoMaxAge {
+			kept = append(kept, x)
+		}
+	}
+	return kept
+}
+
+// takeEchoLocked reports whether text is the echo of a command answer sent
+// by DM, and if so stops waiting for it. The answer is registered before it
+// is sent, so the echo is recognised even if the Gateway delivers it before
+// SendDM returns. The caller holds e.mu.
+func (e *Engine) takeEchoLocked(text string, now time.Time) bool {
+	e.dmEchoes = e.pruneEchoesLocked(now)
+	for i, x := range e.dmEchoes {
+		if x.text == text {
+			e.dmEchoes = append(e.dmEchoes[:i], e.dmEchoes[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// dropEchoLocked stops waiting for the echo of a DM that was not sent. The
+// caller holds e.mu.
+func (e *Engine) dropEchoLocked(text string) {
+	for i := len(e.dmEchoes) - 1; i >= 0; i-- {
+		if e.dmEchoes[i].text == text {
+			e.dmEchoes = append(e.dmEchoes[:i], e.dmEchoes[i+1:]...)
+			return
+		}
+	}
+}
+
+// Shutdown stops the engine cleanly, for when the bot is told to exit
+// (Ctrl+C, or Windows closing the console, logging off or shutting down).
+//
+//   - From the moment it is called, no new message, edit or catch-up is
+//     taken and no new turn starts. Messages waiting out their quiet period
+//     are dropped without being marked as dealt with, so catch-up answers a
+//     direct address among them after the restart.
+//   - A turn already running is given until ctx is done to finish and post
+//     its answer; it does not regenerate.
+//   - When ctx is done, any turn still running is cut off: its Brain call
+//     and sends are cancelled (with ErrShuttingDown as the cause), nothing
+//     is posted, and its messages are left for catch-up, as above. The
+//     Brain gets shutdownBrainGrace to report what the call cost.
+//   - Finally the state (budget, pause, catch-up marks) is saved.
+//
+// Shutdown returns nil if every turn finished, and an error if any had to
+// be cut off. The caller should pick ctx's deadline to fit the platform:
+// Windows ends a console program about five seconds after a close, logoff
+// or shutdown signal, so the simulator (and the bot, in stage 2) give
+// turns three seconds.
+// Calling Shutdown again just waits for the first call's turns to end.
+func (e *Engine) Shutdown(ctx context.Context) error {
+	e.mu.Lock()
+	if e.closing {
+		e.mu.Unlock()
+		e.turns.Wait()
+		return nil
+	}
+	e.closing = true
+	for _, c := range e.convs {
+		if c.timer != nil {
+			c.timer.Stop()
+			c.timer = nil
+		}
+		c.timerGen++ // a timer already firing will find itself superseded
+		if !c.inFlight {
+			c.triggers = nil
+		}
+	}
+	e.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.turns.Wait()
+		close(done)
+	}()
+	var err error
+	select {
+	case <-done:
+	case <-ctx.Done():
+		e.logf("shutting down: cutting off turns still running")
+		e.cancelBase(ErrShuttingDown)
+		<-done
+		err = fmt.Errorf("shutdown cut off running turns: %w", context.Cause(ctx))
+	}
+	e.cancelBase(ErrShuttingDown)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stateErr == "" {
+		// A state file that could not be read is left alone, as at
+		// startup, until the owner resumes the bot.
+		e.saveStateLocked()
+	}
+	return err
 }
 
 // logf writes a log line via the configured logger.

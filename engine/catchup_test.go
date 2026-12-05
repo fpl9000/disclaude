@@ -162,8 +162,11 @@ func TestCatchUpIgnoresCommandsAndMentions(t *testing.T) {
 	if n := len(h.calls()); n != 0 {
 		t.Fatalf("catch-up offered a non-address (%d calls)", n)
 	}
-	if len(h.chat.Sent()) != 0 {
+	if len(h.chat.Sent()) != 0 || len(h.chat.DMs()) != 0 || h.eng.paused {
 		t.Fatal("catch-up ran an owner command")
+	}
+	if strings.Contains(h.eng.Transcript("ch:general"), "!disclaude") {
+		t.Fatal("catch-up recorded an owner command in the transcript")
 	}
 }
 

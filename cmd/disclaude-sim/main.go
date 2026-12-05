@@ -19,8 +19,10 @@
 // or "hi"). The word "Claude" anywhere else is a softer mention: the bot is told it was named and may
 // stay silent, and answering it does not start follow-on mode. The person
 // named "fran"
-// is the owner and may use "!disclaude status|pause|resume|forget". Type
-// "/transcript" to see what Claude would see, and "/quit" to exit.
+// is the owner and may use "!disclaude status|pause|resume|forget"; the
+// answer is shown as a DM to Fran, and the command gets a ✅ reaction. Type
+// "/transcript" to see what Claude would see, and "/quit" (or Ctrl+C) to
+// exit, which shuts the engine down the way the real bot will.
 package main
 
 import (
@@ -28,8 +30,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/fpl9000/disclaude/engine"
@@ -50,9 +54,17 @@ func main() {
 	cfg.QuietPeriod = 2 * time.Second // a little shorter than production, for a snappier demo
 	cfg.Logf = func(format string, args ...any) { fmt.Printf("  (log) "+format+"\n", args...) }
 
-	chat := &engine.FakeChat{OnSend: func(m engine.SentMessage) {
-		fmt.Printf("\n[Claude] %s\n> ", m.Text)
-	}}
+	chat := &engine.FakeChat{
+		OnSend: func(m engine.SentMessage) {
+			fmt.Printf("\n[Claude] %s\n> ", m.Text)
+		},
+		OnDM: func(d engine.SentDM) {
+			fmt.Printf("\n[Claude, DM to %s] %s\n> ", strings.TrimPrefix(d.UserID, "user-"), d.Text)
+		},
+		OnReact: func(r engine.Reaction) {
+			fmt.Printf("\n[Claude reacted %s to %s]\n> ", r.Emoji, r.MessageID)
+		},
+	}
 
 	// The stand-in brain: it reports what a real brain would have been asked.
 	brain := engine.BrainFunc(func(_ context.Context, req engine.Request) (engine.Reply, error) {
@@ -76,6 +88,26 @@ func main() {
 
 	eng := engine.New(cfg, chat, brain, nil)
 
+	// shutdown stops the engine as the real bot will: a turn already
+	// running gets three seconds to finish (Windows allows about five
+	// before it ends a program that was asked to close).
+	shutdown := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := eng.Shutdown(ctx); err != nil {
+			fmt.Println("\n  (log)", err)
+		}
+	}
+	interrupt := make(chan os.Signal, 1)
+	// Ctrl+C is os.Interrupt; on Windows, closing the console window, logging
+	// off and shutting down arrive as syscall.SIGTERM.
+	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-interrupt
+		shutdown()
+		os.Exit(0)
+	}()
+
 	fmt.Println(`disclaude simulator. Type "name: message" (e.g. "sam: hey Claude"), "/transcript", or "/quit".`)
 	var nextID atomic.Int64
 	in := bufio.NewScanner(os.Stdin)
@@ -85,6 +117,7 @@ func main() {
 		switch {
 		case line == "":
 		case line == "/quit":
+			shutdown()
 			return
 		case line == "/transcript":
 			fmt.Println(eng.Transcript("ch:sim"))
