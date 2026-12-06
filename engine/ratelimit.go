@@ -62,6 +62,40 @@ func (l *WindowLimiter) Take(key string, now time.Time) bool {
 	return true
 }
 
+// Refund gives back one event for key recorded at t, so that it no longer
+// counts against the limit. The engine uses it when a direct address took a
+// per-user slot but its turn never ran (paused, out of budget, or over the
+// per-conversation limit): the person was not answered, so the address
+// should not count against them. It does nothing if no event was recorded
+// at t (for example because it has already slid out of the window).
+func (l *WindowLimiter) Refund(key string, t time.Time) {
+	ev := l.events[key]
+	for i := len(ev) - 1; i >= 0; i-- {
+		if ev[i].Equal(t) {
+			ev = append(ev[:i], ev[i+1:]...)
+			break
+		}
+	}
+	if len(ev) == 0 {
+		delete(l.events, key)
+	} else {
+		l.events[key] = ev
+	}
+}
+
+// Sweep forgets every key whose events have all slid out of the window. The
+// per-key lists are only pruned when the key is used again, so without a
+// sweep a key seen once (a person who spoke once, a channel that went
+// quiet) would stay in the map for good.
+func (l *WindowLimiter) Sweep(now time.Time) {
+	for key := range l.events {
+		l.prune(key, now) // deletes the key when nothing is left
+	}
+}
+
+// Len returns the number of keys the limiter is tracking.
+func (l *WindowLimiter) Len() int { return len(l.events) }
+
 // DailyBudget caps replies and estimated spending per calendar day, in a
 // configured time zone. Silent turns cost money too, so cost is recorded for
 // every Brain call, while the reply count only increases when something is
