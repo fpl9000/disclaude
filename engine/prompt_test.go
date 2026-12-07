@@ -148,6 +148,9 @@ func TestDefaultSystemPromptStatesIdentity(t *testing.T) {
 func TestDefaultSystemPromptGivesOwnerTag(t *testing.T) {
 	p := DefaultSystemPrompt("Claude", "Fran", "user-fran")
 	tag := "#" + SpeakerTag("user-fran")
+	if !strings.Contains(p, "never write a tag") {
+		t.Fatal("system prompt does not tell Claude to keep tags out of its messages")
+	}
 	if !strings.Contains(p, "Fran's own messages are labelled with the tag "+tag) {
 		t.Errorf("system prompt lacks the owner's tag %s:\n%s", tag, p)
 	}

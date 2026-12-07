@@ -107,6 +107,17 @@ type Config struct {
 	// turns; they only change the transcript.
 	EditAddressMaxAge time.Duration
 
+	// IdleConversationTTL is how long a conversation may go without a new
+	// message before the engine forgets it: its transcript and follow-on
+	// state are dropped from memory, as a restart would drop them. Without
+	// it the engine would keep every thread and DM it has ever seen until
+	// the process exits, which on a laptop that runs for months adds up.
+	// A conversation that is waiting for or running a turn, or that Claude
+	// is following, is never dropped. Zero keeps conversations forever.
+	// The check runs at most once an hour (see sweepInterval), alongside
+	// the pruning of rate-limit records and old catch-up marks.
+	IdleConversationTTL time.Duration
+
 	// MaxImagesPerTurn is how many pictures Claude may be shown in one turn
 	// (see Request.Images). Zero turns image viewing off: attachments are
 	// then only named in the text.
@@ -179,6 +190,7 @@ func DefaultConfig() Config {
 		FollowOnReserve:        0.30,
 		CatchUpMaxAge:          6 * time.Hour,
 		EditAddressMaxAge:      time.Hour,
+		IdleConversationTTL:    30 * 24 * time.Hour,
 		MaxImagesPerTurn:       3,
 		ImageLookback:          5 * time.Minute,
 		TurnTimeout:            2 * time.Minute,
@@ -213,6 +225,10 @@ type pending struct {
 	mentioned bool // used Claude's name without otherwise addressing it
 	followOn  bool // offered because Claude is following this conversation
 	late      bool // a missed message offered by CatchUp
+	// slotAt is when this message took a slot from its author's per-user
+	// limit, or zero if it took none (follow-on triggers). If the turn is
+	// dropped before it runs, the slot is given back (see refundLocked).
+	slotAt time.Time
 }
 
 // conversation is the engine's state for one channel, thread or DM.
@@ -238,12 +254,21 @@ type conversation struct {
 	engagedUntil    time.Time
 	followOnSilent  int // follow-on turns in a row in which Claude stayed silent
 	followOnReplies int // replies since someone last addressed Claude directly
+
+	// lastActive is when the engine last received a message here, by the
+	// engine's clock; the sweep forgets conversations idle for longer than
+	// Config.IdleConversationTTL.
+	lastActive time.Time
 }
 
 // snapshot is the input to one generation, captured under the lock.
 type snapshot struct {
 	req Request
 	n   int // how many triggers this turn answers
+	// humanDirect is true when at least one of the direct addresses in
+	// the turn came from a person rather than an allowlisted bot. Only
+	// such a turn starts follow-on mode (see followAfterReplyLocked).
+	humanDirect bool
 }
 
 // Engine is the conversation engine. It is safe for concurrent use: the
@@ -274,6 +299,13 @@ type Engine struct {
 	// from the Gateway has not arrived yet, so that the echo can be kept
 	// out of the DM conversation's transcript (see HandleMessage).
 	dmEchoes []dmEcho
+
+	// lastSweep is when sweepLocked last ran.
+	lastSweep time.Time
+	// ownerTag is SpeakerTag(Policy.OwnerID), and tagWarned the authors
+	// already warned about for sharing it (see checkTagLocked).
+	ownerTag  string
+	tagWarned map[string]bool
 
 	// base is the parent of every context the engine creates (Brain
 	// calls, sends, typing). Shutdown cancels it, with ErrShuttingDown as
@@ -322,7 +354,12 @@ func New(cfg Config, chat Chat, brain Brain, clock Clock) *Engine {
 		userLimiter: NewWindowLimiter(cfg.UserAddressesPerWindow, cfg.UserWindow),
 		daily:       DailyBudget{MaxReplies: cfg.DailyMaxReplies, MaxUSD: cfg.DailyMaxUSD, Location: cfg.Location},
 		addresses:   make(map[ConvKey]AddressMark),
+		tagWarned:   make(map[string]bool),
 	}
+	if cfg.Policy.OwnerID != "" {
+		e.ownerTag = SpeakerTag(cfg.Policy.OwnerID)
+	}
+	e.lastSweep = clock.Now()
 	e.base, e.cancelBase = context.WithCancelCause(context.Background())
 	e.loadState()
 	return e
@@ -411,6 +448,7 @@ func (e *Engine) conv(m Message) *conversation {
 		}
 		e.convs[key] = c
 	}
+	c.lastActive = e.clock.Now()
 	return c
 }
 
@@ -427,6 +465,10 @@ func (e *Engine) HandleMessage(m Message) {
 	if m.Time.IsZero() {
 		m.Time = now
 	}
+	if now.Sub(e.lastSweep) >= sweepInterval {
+		e.sweepLocked(now)
+	}
+	e.checkTagLocked(m)
 	c := e.conv(m)
 
 	if d == OwnerCommand {
@@ -461,9 +503,16 @@ func (e *Engine) HandleMessage(m Message) {
 	}
 
 	// If Claude is following this conversation, this message keeps the
-	// follow-on window open.
+	// follow-on window open. A message from an allowlisted bot does not:
+	// two bots that each answer the other would otherwise keep Claude in
+	// the conversation, and paying for turns, indefinitely. For the same
+	// reason a bot's message is never offered as a possible continuation,
+	// and a bot's direct address never starts following (see
+	// followAfterReplyLocked); a bot can still address Claude directly,
+	// within the per-user and per-conversation limits.
 	engaged := e.engagedLocked(c, now)
-	if engaged {
+	fromPerson := !m.AuthorIsBot
+	if engaged && fromPerson {
 		c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
 	}
 
@@ -471,7 +520,7 @@ func (e *Engine) HandleMessage(m Message) {
 	switch d {
 	case Direct:
 		if e.userLimiter.Take(m.AuthorID, now) {
-			c.triggers = append(c.triggers, pending{msg: m, direct: true})
+			c.triggers = append(c.triggers, pending{msg: m, direct: true, slotAt: now})
 			wantsTurn = true
 		} else {
 			e.stats.Limited++
@@ -483,14 +532,14 @@ func (e *Engine) HandleMessage(m Message) {
 		// already following, so that a reply to it keeps the window open.
 		// On its own it never starts following.
 		if e.userLimiter.Take(m.AuthorID, now) {
-			c.triggers = append(c.triggers, pending{msg: m, mentioned: true, followOn: engaged})
+			c.triggers = append(c.triggers, pending{msg: m, mentioned: true, followOn: engaged && fromPerson, slotAt: now})
 			wantsTurn = true
 		} else {
 			e.stats.Limited++
 			e.logf("per-user limit: not answering a message in %s", c.key)
 		}
 	case RecordOnly:
-		if engaged && !e.cfg.Policy.isCommand(m.Content) {
+		if engaged && fromPerson && !e.cfg.Policy.isCommand(m.Content) {
 			// A possible continuation of a discussion Claude is part of.
 			// Someone else's attempt at an owner command is not one.
 			c.triggers = append(c.triggers, pending{msg: m, followOn: true})
@@ -618,7 +667,7 @@ func (e *Engine) CatchUp(msgs []Message) {
 		}
 		e.stats.CaughtUp++
 		e.logf("catch-up: answering a missed address in %s", k)
-		c.triggers = append(c.triggers, pending{msg: *pick, direct: true, late: true})
+		c.triggers = append(c.triggers, pending{msg: *pick, direct: true, late: true, slotAt: now})
 		if !c.inFlight {
 			e.armLocked(c)
 		} else {
@@ -759,7 +808,7 @@ func (e *Engine) HandleEdit(m Message) {
 		c.stale = true
 	}
 	e.stats.EditAddresses++
-	c.triggers = append(c.triggers, pending{msg: m, direct: true})
+	c.triggers = append(c.triggers, pending{msg: m, direct: true, slotAt: now})
 	e.armLocked(c)
 }
 
@@ -872,6 +921,7 @@ func (e *Engine) startTurnLocked(c *conversation) (snapshot, bool) {
 		e.stats.Limited++
 		e.logf("%s: not answering %d message(s) in %s", reason, len(c.triggers), c.key)
 		e.markHandledLocked(c, c.triggers)
+		e.refundLocked(c.triggers)
 		c.triggers = nil
 		return snapshot{}, false
 	}
@@ -900,10 +950,14 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		Now:          e.clock.Now().In(e.location()),
 	}
 	req.BudgetUSD = e.turnBudgetLocked(followOnOnly(c.triggers), e.clock.Now())
+	humanDirect := false
 	for _, p := range c.triggers {
 		req.Triggers = append(req.Triggers, p.msg)
 		if p.direct {
 			req.Direct = true
+			if !p.msg.AuthorIsBot {
+				humanDirect = true
+			}
 		}
 		if p.mentioned {
 			req.Mentioned = true
@@ -916,7 +970,7 @@ func (e *Engine) snapshotLocked(c *conversation) snapshot {
 		}
 	}
 	req.Images = e.turnImagesLocked(c)
-	return snapshot{req: req, n: len(c.triggers)}
+	return snapshot{req: req, n: len(c.triggers), humanDirect: humanDirect}
 }
 
 // turnImagesLocked picks the pictures to show Claude in a turn (see
@@ -1168,7 +1222,7 @@ func (e *Engine) runTurn(c *conversation, snap snapshot) {
 			c.history.Add(ent)
 		}
 		if len(sentIDs) > 0 {
-			e.followAfterReplyLocked(c, snap.req, now)
+			e.followAfterReplyLocked(c, snap, now)
 			e.convLimiter.Record(string(c.key), now)
 			e.daily.AddReply(now)
 			e.saveStateLocked()
@@ -1335,19 +1389,22 @@ func (e *Engine) finishLocked(c *conversation, answered int) {
 // followAfterReplyLocked updates the follow-on state after Claude posted a
 // reply. The caller holds e.mu.
 //
-//   - A reply to a direct address starts (or restarts) following, with a
-//     fresh count of follow-on replies.
+//   - A reply to a direct address from a person starts (or restarts)
+//     following, with a fresh count of follow-on replies. A direct address
+//     from an allowlisted bot does not, so that bots cannot hold Claude in
+//     a conversation; a turn of bot addresses alone changes nothing.
 //   - A reply to a follow-on turn keeps following, unless it is the
 //     FollowOnMaxReplies-th such reply since the last direct address; then
 //     Claude stops following until someone addresses it directly again.
 //   - A reply prompted only by name mentions (neither flag set) changes
 //     nothing, so a name alone never starts following.
-func (e *Engine) followAfterReplyLocked(c *conversation, req Request, now time.Time) {
+func (e *Engine) followAfterReplyLocked(c *conversation, snap snapshot, now time.Time) {
 	if e.cfg.FollowOnWindow <= 0 {
 		return
 	}
+	req := snap.req
 	switch {
-	case req.Direct:
+	case snap.humanDirect:
 		c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
 		c.followOnSilent = 0
 		c.followOnReplies = 0
@@ -1361,6 +1418,84 @@ func (e *Engine) followAfterReplyLocked(c *conversation, req Request, now time.T
 			return
 		}
 		c.engagedUntil = now.Add(e.cfg.FollowOnWindow)
+	}
+}
+
+// refundLocked gives back the per-user slots taken by triggers whose turn
+// was dropped before it ran, so that a pause, an exhausted budget or a busy
+// channel does not also use up people's own allowance: they were not
+// answered, so the addresses should not count against them. The caller
+// holds e.mu.
+func (e *Engine) refundLocked(ts []pending) {
+	for _, p := range ts {
+		if !p.slotAt.IsZero() {
+			e.userLimiter.Refund(p.msg.AuthorID, p.slotAt)
+		}
+	}
+}
+
+// sweepInterval is how often sweepLocked runs. It runs from HandleMessage,
+// so an idle bot does no work at all.
+const sweepInterval = time.Hour
+
+// sweepLocked forgets state that is no longer needed, so that memory and
+// the state file do not grow for as long as the process runs:
+//
+//   - conversations idle for longer than Config.IdleConversationTTL, unless
+//     a turn is waiting or running there or Claude is following it;
+//   - rate-limit records that have slid out of their windows;
+//   - catch-up marks (State.Addresses) older than both CatchUpMaxAge and
+//     EditAddressMaxAge, which can no longer stop anything from being
+//     answered twice, since every message they cover is too old to be
+//     answered by catch-up or an edit anyway;
+//   - DM echoes that never arrived.
+//
+// The caller holds e.mu.
+func (e *Engine) sweepLocked(now time.Time) {
+	e.lastSweep = now
+	if ttl := e.cfg.IdleConversationTTL; ttl > 0 {
+		for k, c := range e.convs {
+			if c.inFlight || c.timer != nil || len(c.triggers) > 0 || e.engagedLocked(c, now) {
+				continue
+			}
+			if now.Sub(c.lastActive) > ttl {
+				delete(e.convs, k)
+			}
+		}
+	}
+	e.convLimiter.Sweep(now)
+	e.userLimiter.Sweep(now)
+
+	maxAge := e.cfg.CatchUpMaxAge
+	if e.cfg.EditAddressMaxAge > maxAge {
+		maxAge = e.cfg.EditAddressMaxAge
+	}
+	dropped := 0
+	for k, m := range e.addresses {
+		if now.Sub(m.Time) > maxAge {
+			delete(e.addresses, k)
+			dropped++
+		}
+	}
+	if dropped > 0 && e.stateErr == "" {
+		e.saveStateLocked()
+	}
+	e.dmEchoes = e.pruneEchoesLocked(now)
+}
+
+// checkTagLocked logs a warning, once per author, when someone other than
+// the owner has the owner's speaker tag. The system prompt tells Claude
+// which tag is the owner's, so such a person would look like the owner to
+// Claude. With six-digit tags this should never happen by chance (about 1
+// in 16.7 million per pair); if it does, the owner can change the tag
+// length or remove the person from the allowlist. The caller holds e.mu.
+func (e *Engine) checkTagLocked(m Message) {
+	if e.ownerTag == "" || m.AuthorID == e.cfg.Policy.OwnerID || m.AuthorID == e.cfg.Policy.BotUserID || e.tagWarned[m.AuthorID] {
+		return
+	}
+	if SpeakerTag(m.AuthorID) == e.ownerTag {
+		e.tagWarned[m.AuthorID] = true
+		e.logf("WARNING: %s (user %s) has the same speaker tag as the owner (#%s); Claude cannot tell them apart by tag", cleanName(m.AuthorName), m.AuthorID, e.ownerTag)
 	}
 }
 
@@ -1455,6 +1590,12 @@ func (e *Engine) runCommandLocked(c *conversation, m Message) string {
 		return "Resumed."
 	case "forget":
 		c.history.Clear()
+		if !c.inFlight {
+			// Waiting messages will not be answered now, so their authors
+			// get their slots back. (While a turn is running, the messages
+			// it is answering are still answered, so nothing is refunded.)
+			e.refundLocked(c.triggers)
+		}
 		c.triggers = nil
 		c.engagedUntil = time.Time{}
 		c.followOnSilent = 0

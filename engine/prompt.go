@@ -34,7 +34,7 @@ func DefaultSystemPrompt(botName, ownerName, ownerID string) string {
 
 How to take part:
 - Write like a thoughtful person in a group chat: short, conversational, using people's names. Avoid headings and long bullet lists unless someone asks for detail.
-- Several people may be talking. Each transcript line is labelled [Name #tag]; the tag identifies the person even if two people share a name. Your own past lines are labelled [%[1]s]. Write only your own message, without a label: never write lines for anyone else. A line such as "(3 days later)" marks a long silence; a question asked before one may be stale, so check whether it still matters before answering it.
+- Several people may be talking. Each transcript line is labelled [Name #tag]; the tag identifies the person even if two people share a name. Your own past lines are labelled [%[1]s]. Write only your own message, without a label: never write lines for anyone else. The tags are only for you: refer to people by name and never write a tag (such as #a1b2c3) in your message. A line such as "(3 days later)" marks a long silence; a question asked before one may be stale, so check whether it still matters before answering it.
 - If several people addressed you, answer them together in one message, naming each.
 - People sometimes say your name while talking about you, or about Claude Code or another Claude product, rather than to you. That is not a question for you; stay silent unless someone is speaking to you.
 - Once you have joined a discussion, people may carry it on without naming you. Answer what is meant for you or continues your exchange; when people have turned to talking among themselves, stay out of it.
@@ -143,18 +143,20 @@ func FormatNow(t time.Time) string {
 var silentTokenRE = regexp.MustCompile(`(?i)<\s*/?\s*silent\s*/?\s*>`)
 
 // otherSpeakerRE matches the start of a line that imitates another person's
-// transcript label, "[Name #1a2b]:" or "[Name #1a2b, replying to ...]:". The
-// four-hex-digit tag is what makes it a transcript label rather than, say, a
-// Markdown reference link ("[1]: https://...").
-var otherSpeakerRE = regexp.MustCompile(`^\[[^\]\n]* #[0-9a-f]{4}(?:, replying to [^\]\n]*)?\]:`)
+// transcript label, "[Name #1a2b3c]:" or "[Name #1a2b3c, replying to ...]:". The
+// hex-digit tag is what makes it a transcript label rather than, say, a
+// Markdown reference link ("[1]: https://..."). Tags are six digits; the
+// pattern accepts four to eight so that a label copied from an older
+// transcript, or a slightly wrong imitation, is still caught.
+var otherSpeakerRE = regexp.MustCompile(`^\[[^\]\n]* #[0-9a-f]{4,8}(?:, replying to [^\]\n]*)?\]:`)
 
 // selfLabelRE returns a pattern matching Claude's own transcript label at
 // the start of a line, in any of the forms Claude might copy from the
-// transcript: "[Claude]:", "[Claude, replying to Sam #ab12]:", or with a tag
-// it invented, "[Claude #1a2b]:".
+// transcript: "[Claude]:", "[Claude, replying to Sam #ab12e4]:", or with a tag
+// it invented, "[Claude #1a2b3c]:".
 func selfLabelRE(selfName string) *regexp.Regexp {
 	return regexp.MustCompile(`(?im)^\[` + regexp.QuoteMeta(cleanName(selfName)) +
-		`(?: #[0-9a-f]{4})?(?:, replying to [^\]\n]*)?\]:[ \t]*`)
+		`(?: #[0-9a-f]{4,8})?(?:, replying to [^\]\n]*)?\]:[ \t]*`)
 }
 
 // ParseModelOutput turns Claude's raw text into a Reply. Claude reads a
@@ -163,9 +165,9 @@ func selfLabelRE(selfName string) *regexp.Regexp {
 // does not always do cleanly. ParseModelOutput therefore:
 //
 //  1. removes Claude's own label wherever a line starts with it ("[Claude]:",
-//     "[Claude, replying to Sam #ab12]:"), keeping the text after it;
+//     "[Claude, replying to Sam #ab12e4]:"), keeping the text after it;
 //  2. drops everything from the first line that starts with another
-//     person's label ("[Sam #ab12]: ..."), because that is Claude writing the
+//     person's label ("[Sam #ab12e4]: ..."), because that is Claude writing the
 //     rest of the conversation, not its own message;
 //  3. removes the silent token wherever it appears; if Claude wrote some text
 //     as well (for example "Sure.\n<silent/>"), the text is posted without

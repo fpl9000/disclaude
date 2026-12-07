@@ -16,10 +16,12 @@
 //
 // "@claude" addresses the bot directly and starts follow-on mode, and so
 // does opening a message with "Claude," or "Claude:" (optionally after "hey"
-// or "hi"). The word "Claude" anywhere else is a softer mention: the bot is told it was named and may
-// stay silent, and answering it does not start follow-on mode. The person
-// named "fran"
-// is the owner and may use "!disclaude status|pause|resume|forget"; the
+// or "hi"). The word "Claude" anywhere else is a softer mention: the bot is
+// told it was named and may stay silent, and answering it does not start
+// follow-on mode. The stand-in always answers a direct address; on a name
+// mention or a follow-on turn it answers only a question (a message with
+// "?") and otherwise stays silent, as the real Claude often will. The person
+// named "fran" is the owner and may use "!disclaude status|pause|resume|forget"; the
 // answer is shown as a DM to Fran, and the command gets a ✅ reaction. Type
 // "/transcript" to see what Claude would see, and "/quit" (or Ctrl+C) to
 // exit, which shuts the engine down the way the real bot will.
@@ -67,11 +69,24 @@ func main() {
 	}
 
 	// The stand-in brain: it reports what a real brain would have been asked.
+	// Like the real one, it may decline to speak when it was not addressed
+	// directly: on a name mention or a follow-on turn it answers only if
+	// one of the messages asks a question (contains "?"), and otherwise
+	// stays silent, so that the simulator shows how follow-on mode winds
+	// down after FollowOnMaxSilent silent turns.
 	brain := engine.BrainFunc(func(_ context.Context, req engine.Request) (engine.Reply, error) {
 		time.Sleep(700 * time.Millisecond) // pretend to think
 		var who []string
+		asks := false
 		for _, t := range req.Triggers {
 			who = append(who, t.AuthorName)
+			if strings.Contains(t.Text(), "?") {
+				asks = true
+			}
+		}
+		if !req.Direct && !asks {
+			fmt.Printf("\n[Claude stayed silent: %s did not ask anything]\n> ", strings.Join(who, " and "))
+			return engine.Reply{Silent: true}, nil
 		}
 		lines := strings.Count(req.Transcript, "\n") + 1
 		kind := "addressed by"
